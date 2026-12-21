@@ -243,11 +243,66 @@ Queries return a result object containing the calculated transform along with ex
 - Combinable quality flags: `STALE`, `EXTRAPOLATED`, `DISCONTINUITY_NEARBY`.
 - Sample time, receive age, and clock synchronization uncertainty — derived per query, never cached.
 
+## ROS 2 / tf2 Interoperability
+
+ROS 2's tf2 is not replaced inside DRM: it is reached through an explicit
+adapter at the boundary (`drm-spatial::tf2`, [tf2-adapter.md](algorithms/spatial/tf2-adapter.md)).
+The adapter is a thin layer around `QueryEngine`, never a second transform
+engine:
+
+- **ROS → DRM**: `tf2_msgs/TFMessage` CDR payloads are decoded with `drm-cdr`;
+  permitted `TransformStamped` updates are validated all-or-nothing (declared
+  child frame, matching parent, unchanged static value) and published as
+  `EdgeSample`s on their declared dynamic edges.
+- **DRM → ROS**: `export_latest(target, reference, now_ns)` returns one
+  `TfTransform` with the result's coherent sample time; `encode_tf_message`
+  emits `TFMessage` CDR for `/tf`, and `static_transforms` +
+  `encode_tf_message` emit `/tf_static` (publish with `transient_local`).
+- **Ownership**: one declared parent per child; duplicate registration or a
+  parent mismatch is `ConflictingParent`; an undeclared child is
+  `UnauthorizedFrame`; a second live writer on an edge is `WriterConflict`
+  (`EdgeAuthority`).
+- **Time**: every decoded stamp keeps its ROS clock identity; the receive time
+  keeps the configured local clock identity. No implicit cross-clock
+  comparison (see *Temporal Precision and Hardware Clocks*).
+- **Reachability**: the adapter is exposed append-only in the C ABI group
+  `drm_spatial_*` (`drm_spatial_open`, `_register_static`, `_register_dynamic`,
+  `_apply_tf_message`, `_export_latest`, `_encode_tf_latest`,
+  `_encode_tf_static`, `_close`) so the ROS 2 bridge and other non-Rust
+  processes use the same engine. REQ: REQ-SPATIAL-010, REQ-SPATIAL-030,
+  REQ-SPATIAL-035, REQ-CORE-107.
+
+## C ABI and Language Bindings
+
+The spatial runtime is reachable from non-Rust processes through the opaque
+`drm_spatial_adapter` handle declared in `bindings/c/include/drm/drm.h`:
+static/dynamic frame registration, `TFMessage` ingestion, latest-transform
+export, and `/tf`/`/tf_static` CDR encoding. The handle owns the `QueryEngine`
+and `EdgeAuthority` locks; the caller owns the returned buffers and must keep
+string/array arguments valid for the duration of each call. C++, Rust, and
+Python spatial bindings are generated/typed in later phases; the C ABI is the
+stable contract they wrap. REQ: REQ-CORE-107, REQ-SPATIAL-010.
+
 ## Shared Memory and Microcontrollers
 
 - **Host System**: Dynamic edge slots are stored in shared memory with lockless sequence counters, allowing Python, Rust, C++, and TypeScript nodes to read transforms simultaneously without mutex contention. Each slot stores the transform plus both its sample and receive timestamps; the sample clock identity (domain and epoch) is tracked per edge in channel metadata — a device reset bumps the epoch rather than rewriting per-sample bytes.
 - **Physical Boundaries**: Only changing dynamic edges are transmitted across external links.
 - **Microcontrollers**: An MCU needing camera coordinates receives the pre-calculated `base_to_camera` constant at build time. When it receives the dynamic `world_to_base` transform over serial or network links, it executes a single straight-line multiplication with zero heap allocation, zero string lookups, and zero tree traversal.
+
+## Implementation Status
+
+| Component | Implementation | Evidence |
+|---|---|---|
+| Typed quantities, SE(3), clocks, calibration | `crates/drm-spatial/src/{types,transform,clock,cache}.rs` | unit/property suites |
+| Compiled plan + query engine | `crates/drm-spatial/src/{forest,plan,query,history}.rs` | `crates/drm-spatial/tests/queries.rs` |
+| Runtime spatial index / proximity | `crates/drm-spatial/src/{grid,proximity}.rs` | `grid_zero_alloc`, `proximity.rs` |
+| Reparenting / discontinuities | `crates/drm-spatial/src/{forest,query}.rs` | `tests/reparent.rs` |
+| ROS 2 tf2 adapter | `crates/drm-spatial/src/tf2.rs` | `tests/tf2_adapter.rs` |
+| C ABI spatial surface | `crates/drm-ffi/src/spatial.rs`, `drm.h` | `crates/drm-ffi/tests/spatial_abi.rs` |
+| ROS 2 bridge topic transport | `bindings/cpp/ros2-bridge/` | `tests/ros2_bridge/run_bridge_probe.sh`, `package_matrix.sh`, `real_packages.sh` |
+
+REQ: REQ-SPATIAL-010, REQ-SPATIAL-024, REQ-SPATIAL-030, REQ-SPATIAL-035,
+REQ-CORE-107.
 
 ## Application Code Experience
 
@@ -276,10 +331,20 @@ for hit in space.nearby("map", gripper_pt, radius=2.0):
     obj = space.latest(hit.handle, "map")
 ```
 
-In C (microcontrollers):
+In C (microcontrollers and host bridges):
 ```c
-struct Transform3 world_camera;
-if (drm_spatial_latest_world_camera(&world_camera)) {
+/* The adapter owns the engine; the caller owns the output buffer. */
+drm_spatial_adapter *space = NULL;
+drm_spatial_open(2, 0, 0, 0, 0, 0, 0, &space);
+
+double t[3] = {0.0, 1.0, 0.0};
+double q[4] = {0.0, 0.0, 0.0, 1.0};
+drm_spatial_register_static(space, "base_link", "lidar", t, q);
+drm_spatial_register_dynamic(space, "map", "base_link", 0, NULL, 1);
+
+drm_tf_sample world_camera;
+if (drm_spatial_export_latest(space, "lidar", "map", now_ns, &world_camera) == DRM_OK) {
     aim_gimbal(world_camera.translation);
 }
+drm_spatial_close(space);
 ```
