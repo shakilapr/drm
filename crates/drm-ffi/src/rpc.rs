@@ -185,6 +185,10 @@ impl UnaryService for CService {
         }
     }
 
+    fn progress(&self, state: &ActionState) -> Vec<u8> {
+        state.scratch().to_vec()
+    }
+
     fn finish(&self, state: &ActionState) -> Vec<u8> {
         state.scratch().to_vec()
     }

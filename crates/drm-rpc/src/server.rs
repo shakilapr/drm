@@ -39,6 +39,13 @@ pub trait UnaryService {
         None
     }
 
+    /// Advisory progress payload derived from the current action state; empty
+    /// by default. Emitted with each phase's `Progress` event.
+    /// REQ: REQ-OPS-010, REQ-OPS-022.
+    fn progress(&self, _state: &crate::action::ActionState) -> Vec<u8> {
+        Vec::new()
+    }
+
     /// Terminal payload derived from a completed action's final state; empty by
     /// default. Called only on a natural `Terminal` (never on `Cancelled`).
     /// REQ: REQ-OPS-010.
@@ -475,7 +482,8 @@ impl<'a, S: UnaryService> RpcServer<'a, S> {
                 self.served = self.served.saturating_add(1);
             }
             ActionStep::Progress => {
-                let ev = self.event(op.cid, EventKind::Progress, Status::Ok, Vec::new());
+                let payload = self.service.progress(exec.state());
+                let ev = self.event(op.cid, EventKind::Progress, Status::Ok, payload);
                 self.commit_to(op.client_id, ev);
                 op.action = Some(exec);
                 self.ops.place(slot, op);

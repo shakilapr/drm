@@ -137,6 +137,10 @@ impl UnaryService for PhaseAction {
         Some(&ACTION_PHASES)
     }
 
+    fn progress(&self, state: &ActionState) -> Vec<u8> {
+        state.scratch().to_vec()
+    }
+
     fn finish(&self, state: &ActionState) -> Vec<u8> {
         state.scratch().to_vec()
     }
@@ -659,6 +663,11 @@ fn action_runs_all_phases() {
     );
     assert_eq!(client.cancel_accepted_count(), 0);
     assert_eq!(client.terminal_count(), 1, "Terminal observed");
+    assert_eq!(
+        client.last_progress(),
+        b"inABC",
+        "last advisory progress state"
+    );
 }
 
 /// REQ: REQ-OPS-011 — I-RPC2/I-RPC8: cancelling after `k` completed phases

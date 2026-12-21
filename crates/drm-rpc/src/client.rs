@@ -109,6 +109,7 @@ pub struct RpcClient<'a> {
     write_buf: Vec<u8>,
     read_buf: Vec<u8>,
     cancel_buf: [u8; codec::CANCEL_FRAME],
+    last_progress: Vec<u8>,
 }
 
 impl<'a> RpcClient<'a> {
@@ -186,6 +187,7 @@ impl<'a> RpcClient<'a> {
             write_buf,
             read_buf,
             cancel_buf: [0_u8; codec::CANCEL_FRAME],
+            last_progress: Vec::new(),
         })
     }
 
@@ -401,6 +403,13 @@ impl<'a> RpcClient<'a> {
         self.progress_count
     }
 
+    /// Payload of the most recently observed `Progress` event (advisory).
+    /// REQ: REQ-OPS-010, REQ-OPS-022.
+    #[must_use]
+    pub fn last_progress(&self) -> &[u8] {
+        &self.last_progress
+    }
+
     /// `CancelAccepted` events observed (`I-RPC2`).
     /// REQ: REQ-OPS-011, REQ-OPS-025.
     #[must_use]
@@ -452,6 +461,10 @@ impl<'a> RpcClient<'a> {
             self.observed_session = ev.server_session;
         }
         self.observe_kind(ev.kind);
+        if matches!(ev.kind, EventKind::Progress) {
+            self.last_progress.clear();
+            self.last_progress.extend_from_slice(&ev.payload);
+        }
         let decision = match self
             .waiters
             .iter()

@@ -53,6 +53,10 @@ Topic conventions (static, generated from service declarations in manifests):
 - **I-RPC4 CoreUntouched**: rpc adds zero new channel semantics — only the declared topics. Test: code-audit + verify catalogue unchanged.
 - **I-RPC5 SingleWriter**: every generated RPC topic has exactly one publisher; server fan-in is an explicit deterministic multiplexer. Test: `rpc_single_writer`.
 - **I-RPC6 BoundedState**: operation table, per-client outboxes, and the cancel table have declared fixed capacities; full ⇒ `RpcBusy` at admission; the cancel table is session-scoped and garbage-collected — never unbounded growth. Test: `rpc_capacity`.
+- **ProgressPayload**: `Progress` events may carry advisory payload bytes (for
+  action feedback); the payload is replace-on-new/coalesced and discarded when a
+  terminal event commits. The client exposes the most recent payload via
+  `RpcClient::last_progress`. REQ: REQ-OPS-010, REQ-OPS-022.
 - **I-RPC7 AcceptedCompletes**: admission reserves the operation and its guaranteed terminal slot **before** a request is consumed; `publish ≠ accepted` — acceptance means admitted to the bounded operation table. Once accepted, lifecycle/terminal events occupy reserved outbox capacity until the client topic accepts them or the session fails. `Progress` is advisory: 0-or-1 pending, replaced by newer progress, discarded on terminal — it never displaces guaranteed capacity. Test: `rpc_response_pressure`, `rpc_outbox_classes`.
 - **I-RPC8 CancelBoundHonest**: `Phase.expected_max_duration_ns` is SLO metadata — declared, not enforced; middleware cannot preempt user code. Guaranteed: `CancelAccepted` within one reactor loop; no new phase starts after token observation. Intra-phase responsiveness requires cooperative checkpoints. Test: `rpc_cancel_bound` (ack ≤ poll interval; no-phase-start proof), `rpc_handler_overrun` (handler exceeds declared duration: ack still ≤ poll interval; SLO violation reported).
 - **I-RPC9 ServerSession**: a random `server_session: u128` is regenerated at every server start; requests carrying a non-zero stale session are dropped + counted, never executed; `Accepted` echoes the session. Clients observe the event-topic epoch change and fail open calls with `RpcPeerRestarted`; there is no automatic re-execution — retry is an explicit client decision. Test: `server_crash_restart` (crash before execution / during / after side effect before response / after response publish; restart with retained client request histories).
@@ -128,7 +132,7 @@ fn run_action(op: &mut Operation, phases: &[Phase], ctx: &ActionContext) {
  for ph in phases {
   if ctx.cancelled() { op.outbox.commit(Terminal { outcome: Cancelled, .. }); return; } // I-RPC2
   ph.execute(&mut op.state, ctx); // cooperative checkpoints; expected_max_duration_ns = SLO metadata (I-RPC8)
-  op.outbox.commit(Progress { .. }); // advisory — outbox may coalesce (I-RPC7)
+  op.outbox.commit(Progress { payload: progress(&op.state) }); // advisory — may coalesce (I-RPC7)
  }
  op.outbox.commit(Terminal { outcome: from_status(op.state), .. });
 }
