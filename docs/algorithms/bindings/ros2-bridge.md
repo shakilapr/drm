@@ -31,7 +31,10 @@ struct DrmEndpoint { deployment_id, slot, schema_hash, layout_hash,
 Mapping syntax (command line): `drm:<canonical>=ros:<topic>@<type>[;<flags>]` for
 ROS→DRM and `ros:<topic>@<type>[;<flags>]=drm:<canonical>` for DRM→ROS, where
 `<flags>` is a `;`-separated list of `transient_local`, `best_effort`,
-`reliable`, `volatile`.
+`reliable`, `volatile`. Service mappings use
+`rpc:ros:<service>@<type>=drm:<req>,<cancel>,<event>[;client=N]`: the bridge acts
+as the DRM RPC server for those three declared topics and calls the ROS service
+through `rclcpp::GenericClient`, forwarding CDR request/response bytes.
 
 ## Invariants
 
@@ -84,7 +87,13 @@ fn main(deployment_json, lock_dir, mappings) -> ExitCode {
 3. **DRM→ROS.** `read_next` copies one sample into the declared capacity; the
    bridge publishes it as a serialized ROS message. `NoSample`/`Retry` are normal
    idling, not errors.
-4. **Shutdown.** Every attachment is closed; the segment outlives the bridge if
+4. **DRM ↔ ROS service.** `rpc:` mappings open a DRM RPC server over the
+   declared request/cancel/event topics; each admitted request is deserialized
+   into the ROS service request message, sent via `rclcpp::GenericClient`, and
+   the serialized response is returned as the RPC terminal payload. The main
+   loop advances `drm_rpc_server_step` every iteration; a timeout cleans up the
+   pending generic request and returns `DRM_ERR_RETRY`.
+5. **Shutdown.** Every attachment is closed; the segment outlives the bridge if
    the publisher still holds it.
 
 ## Edge Cases & Errors
@@ -100,6 +109,8 @@ fn main(deployment_json, lock_dir, mappings) -> ExitCode {
 | Latched ROS topic without `transient_local` | no retained sample; declare the flag (`I-BR6`) |
 | Latched topic (`transient_local`) without `reliable` | subscription defaults RELIABLE so the retained sample is delivered (`I-BR6`) |
 | One channel's read/publish fails | other channels continue (isolation) |
+| DRM RPC request payload is not a valid CDR service request | terminal `InvalidData`, other channels continue |
+| ROS service does not answer within timeout | pending generic request removed; terminal `Retry` |
 
 ## Test Matrix
 
@@ -113,3 +124,4 @@ fn main(deployment_json, lock_dir, mappings) -> ExitCode {
 | `bridge_waits_for_publisher` | I-BR4 |
 | `bridge_refuses_non_message_type` | I-BR5 |
 | `bridge_honours_declared_qos` | I-BR6: `/tf_static` arrives only with `transient_local` |
+| `rpc_service_probe.sh` | DRM RPC client → bridge → real ROS 2 `SetBool` service → DRM client |

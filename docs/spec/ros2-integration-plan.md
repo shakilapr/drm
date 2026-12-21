@@ -229,7 +229,7 @@ Current evidence on ROS 2 Jazzy:
 | Real nodes, not synthetic publishers | `real_packages.sh`: `tf2_ros` static transforms, `robot_state_publisher`, `teleop_twist_keyboard`, `rosbag2` recording, headless `rviz2` |
 | Latched TF (`/tf_static`) delivered | bridge latched subscriptions default RELIABLE; `tf2_ros` case passes |
 | Interface definitions translate | 777 interface parts across the installed 40-package Jazzy tree, 0 failures (including `.srv`/`.action`) |
-| Services/actions at runtime | **partially landed**: `drm-rpc::RpcTopic` over `Channel`/`AttachedChannel`/`OwnedAttachedTopic` (ADR-0009), and append-only service/action C ABI `drm_rpc_client_open`/`_call`/`_close` + `drm_rpc_server_open`/`_step`/`_close` + `drm_rpc_server_open_action` with `rpc_abi_service_round_trip` and `rpc_abi_action_phases_round_trip` passing. **Open**: ROS bridge service/action mapping and ROS-host end-to-end service/action test; `std_srvs` is still refused as a non-message mapping (I-BR5) |
+| Services/actions at runtime | **service client path landed**: DRM RPC client → bridge `rpc:` mapping → real ROS 2 `SetBool` service passes (`tests/ros2_bridge/rpc_service_probe.sh`), using `drm_rpc_server_*` and `rclcpp::GenericClient` with CDR request/response conversion. **Open**: ROS client → DRM service server, action bridging, and `std_srvs` is still refused as a non-message topic mapping (I-BR5) |
 
 Remaining work is the dedicated service/action compatibility layer
 (`drm-rpc` attached transport + C ABI + bridge mapping), not topic transport.
