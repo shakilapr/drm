@@ -560,7 +560,9 @@ fn main() {
              sys.path.insert(0, {gen:?})\n\
              from nodes import controller\n\
              assert hasattr(controller, \"publish_control_target\"), dir(controller)\n\
-             assert hasattr(controller, \"read_control_state\"), dir(controller)\n",
+             assert hasattr(controller, \"read_control_state\"), dir(controller)\n\
+             assert hasattr(controller, \"publish_attached_control_target\"), dir(controller)\n\
+             assert hasattr(controller, \"read_attached_control_state\"), dir(controller)\n",
             gen = root.join(".drm/gen/python").to_string_lossy()
         );
         let driver_path = root.join("driver.py");
@@ -590,6 +592,14 @@ fn main() {
             .unwrap_or_else(|e| unreachable!("read node module: {e}"));
         assert!(text.contains("pub fn publish_control_target"), "{text}");
         assert!(text.contains("pub fn read_control_state"), "{text}");
+        assert!(
+            text.contains("pub fn publish_attached_control_target"),
+            "{text}"
+        );
+        assert!(
+            text.contains("pub fn read_attached_control_state"),
+            "{text}"
+        );
         assert!(!text.contains("424242"), "no runtime handle numeral (I-G9)");
         let _ = fs::remove_dir_all(&root);
     }

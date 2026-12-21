@@ -54,8 +54,10 @@ never re-checked in steady state — I-M2):
 fn publish(&self, src: &[u8]) -> Result<u64, Status>;          // sequence number
 fn read_latest(&self, cur: &mut Cursor, dst: &mut [u8]) -> Result<Option<u64>, Status>;
 fn read_next(&self, cur: &mut Cursor, dst: &mut [u8]) -> Result<ReadOutcome, Status>;
-fn borrow_latest(&self, slot: &mut HazardSlot) -> Result<Borrowed, Status>;
-fn release(&self, slot: &mut HazardSlot) -> Result<(), Status>;
+fn borrow_latest(&self, record: &MappedConsumerRec, state: &mut ReaderState) -> Result<Option<AttachedBorrow>, Status>;
+fn borrow_next(&self, record: &MappedConsumerRec, record_index: u32, state: &mut ReaderState) -> Result<BorrowOutcome, Status>;
+fn read_next_acked(&self, state: &mut ReaderState, record_index: Option<u32>, dst: &mut [u8]) -> Result<ReadOutcome, Status>;
+fn ack_record(&self, record_index: u32, seq: u64) -> Result<(), Status>;
 ```
 
 ## Invariants
@@ -90,21 +92,36 @@ fn release(&self, slot: &mut HazardSlot) -> Result<(), Status>;
 | `attached_slot_align_mismatch_refused` (stride ≠ descriptor size) | I-AT1 | `REQ-CORE-103` | implemented |
 | `attached_second_publisher_refused` (`perf-matrix` cross-process leg) | I-AT2 | `REQ-CORE-104` | covered by the lifecycle harness |
 | `attached_consumer_stalled_reclaimed` | I-AT3 | `REQ-CORE-103` | pending |
-| `attached_borrow_copy_only` | I-AT4 | `REQ-CORE-103` | pending |
+| `attached_borrow_hazard_and_claim_lifecycle` | I-AT3, I-AT4 | `REQ-CORE-103`, `REQ-CORE-006` | implemented |
+| `attached_required_ack_gates_reject_publish` | I-AT6 | `REQ-CORE-040`, `REQ-CORE-001` | implemented |
 | `attached_epoch_restart_observed` | I-AT5 | `REQ-CORE-106` | pending |
 | `attached_equivalence_vs_channel` | I-AT6 | `REQ-CORE-105` | pending |
 | `attached_abi_append_only` | — | `REQ-CORE-107` | pending |
 
 ## Implementation Status
 
-The copy-form data path is implemented in `crates/drm-core/src/channel/attached.rs`
-(`AttachedChannel::publish` / `read_latest` / `read_next`), reusing the ring, pool,
-and overflow helpers the in-process `Channel` uses; `HistoryRing::from_mapped`
+The copy-form and zero-copy data paths are implemented in
+`crates/drm-core/src/channel/attached.rs` (`AttachedChannel::publish` /
+`read_latest` / `read_next` / `read_next_acked` / `read_latest_acked` /
+`borrow_latest` / `borrow_next` / `ack_record`), reusing the ring, pool, and
+overflow helpers the in-process `Channel` uses; `HistoryRing::from_mapped`
 views a segment's ring reservation, so one algorithm serves both forms.
-Outstanding in this document: the zero-copy borrow form, consumer hazard
-registration for attached readers, and attached required-acknowledgement floors
-(a `reject` channel currently refuses attached publishes).
+Attached consumers claim mapped consumer records through
+`channel::record` (`MappedConsumerRec`, 40-byte wire layout) and
+`lifecycle::consumer_open_registered`: the record's OS lock proves exclusive
+ownership, its hazard word protects borrowed slots, and its persisted
+`ack_seq` floor gates `reject` retirement (`ack_seq > retiring sequence`;
+`reject` with no required record is `InvalidConfig`). Zero-copy borrows return
+`AttachedBorrow` (Drop/release clears the exact hazard word and acknowledges a
+required-sequential floor on release); `BorrowOutcome` reports `Empty`, `Gap`,
+`WouldRetry`. Tests: `attached_borrow_hazard_and_claim_lifecycle` and
+`attached_required_ack_gates_reject_publish`
+(`crates/drm-core/tests/attached_safety.rs`).
 
-The C ABI surface for this path (`drm_attached_open` / `_close` / `_publish` /
-`_read_latest` / `_read_next`) is implemented and covered by
-`crates/drm-ffi/tests/attached_abi.rs` (`REQ-CORE-107`).
+The C ABI surface for this path (`drm_attached_open` / `_open_aligned` /
+`_open_configured` / `_close` / `_publish` / `_read_latest` / `_read_next` /
+`_borrow_latest` / `_borrow_next` / `_borrow_release`) is implemented and
+covered by `crates/drm-ffi/tests/attached_abi.rs` (`REQ-CORE-107`).
+Generated node facades emit typed attached publish/read wrappers over these
+real shared-memory endpoints in C, C++, Rust, and Python
+(`publish_attached_*` / `read_attached_*`).

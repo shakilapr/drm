@@ -45,6 +45,14 @@ diagnostic-consumer range. Each borrower claims one record at consumer-endpoint 
 record ⇒ `Busy`. There is no runtime record allocation — this static count is what makes the
 payload-pool `H` (and the `pool_size >= R + H + 1` proof) verifiable.
 
+Attached-segment consumers use the same record claim: `channel::record` maps
+the 40-byte `MappedConsumerRec` layout inside an attached segment and
+`lifecycle::consumer_open_registered` claims it under the generated consumer
+lock, initialises `ack_seq` from `first_valid_seq`, and closes/abandons it on
+drop (`crates/drm-core/tests/attached_safety.rs`). Required-sequential
+acknowledgement raises `ack_seq` to `seq + 1` monotonically and gates `reject`
+publish retirement (`ack_seq > retiring sequence`).
+
 ## Invariants
 
 - **I-CR1 ExclusiveOwner**: two live processes cannot own one record. Test: `consumer_claim_race`.

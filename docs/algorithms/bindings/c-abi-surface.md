@@ -412,14 +412,23 @@ process exchanges samples with the first.
 | `drm_attached_publish` | Copy publish; `DRM_ERR_BUSY` under a concurrent publish, `DRM_ERR_POOL_EXHAUSTED` when the pool is spent, sequence returned via `out_seq` |
 | `drm_attached_read_latest` | Newest committed sample into caller memory; `DRM_ERR_NO_SAMPLE` when none is committed, `DRM_ERR_RETRY` when the bounded attempt budget is exhausted |
 | `drm_attached_read_next` | Next sequence after the consumer's cursor; `DRM_ERR_GAP` carries the missed count when the reader fell behind the retained window |
+| `drm_attached_open_configured` | Append-only Phase 2 addition: explicit `consumer_count`, `required_count`, `diagnostic_count`, and `record_index`; a consumer claims that mapped record (OS lock, hazard word, persisted ack floor) |
+| `drm_attached_borrow_latest` | Zero-copy newest-sample borrow through a claimed record; returns a `drm_borrow_view` valid until release/close; second borrow ⇒ `DRM_ERR_BUSY` |
+| `drm_attached_borrow_next` | Zero-copy sequential borrow with gap count; required-sequential acknowledgement is applied on release |
+| `drm_attached_borrow_release` | Releases a token-held attached borrow (clears the exact hazard word and applies a pending required-ack floor); wrong/stale token ⇒ `DRM_ERR_INVALID_BORROW` |
 
 Both sides must agree on `segment_name`, `topic_name`, `lock_dir`, the schema and
 layout hashes, `topic_handle`, `sample_max`, `depth`, `pool`, and
 `overflow_policy`. The payload-slot alignment is the deployment's `slot_align`:
 `drm_attached_open` fixes it at 8, `drm_attached_open_aligned` takes it
 explicitly, and an attach that does not reproduce the descriptor's segment size
-is refused (I-AT1) rather than reading another slot's bytes. Copy form
-only: no borrowed sample crosses the attachment and external I/O must copy first
-(AGENTS.md #5). Test: `attached_abi_publish_then_read`
+is refused (I-AT1) rather than reading another slot's bytes. Copy reads remain
+the default for external I/O (AGENTS.md #5); zero-copy borrows are transient and
+token-held, cleared on release or handle close, with the hazard word pinning the
+slot and required-ack floors gating `reject` retirement. Test:
+`attached_abi_publish_then_read`, `attached_abi_configured_borrow_and_required_ack`
 (`crates/drm-ffi/tests/attached_abi.rs`), `attached_slot_align_mismatch_refused`
-(`crates/drm-core/tests/attached_channel.rs`).
+(`crates/drm-core/tests/attached_channel.rs`),
+`attached_borrow_hazard_and_claim_lifecycle`,
+`attached_required_ack_gates_reject_publish`
+(`crates/drm-core/tests/attached_safety.rs`).

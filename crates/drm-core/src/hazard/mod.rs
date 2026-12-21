@@ -31,6 +31,7 @@ pub const HAZARD_NONE: u32 = u32::MAX;
 
 /// One hazard word per consumer record: packed `{registration_generation:u32, slot:u32}`.
 /// REQ: REQ-CORE-033.
+#[repr(transparent)]
 #[derive(Debug)]
 pub struct HazardWord(AtomicU64);
 
@@ -291,7 +292,7 @@ pub struct Borrow {
 unsafe impl Send for Borrow {}
 
 impl Borrow {
-    fn install(entry: RingEntry, hazard: &HazardWord, word: u64) -> Self {
+    pub(crate) fn install(entry: RingEntry, hazard: &HazardWord, word: u64) -> Self {
         Self {
             entry,
             hazard: std::ptr::from_ref(hazard),
@@ -310,10 +311,20 @@ impl Borrow {
         if self.installed != 0 {
             // SAFETY: hazard pointer has segment lifetime (see unsafe impl Send).
             let word = unsafe { &*self.hazard };
-            let empty = (self.installed >> 32 << 32) | u64::from(HAZARD_NONE);
-            word.compare_exchange(self.installed, empty);
+            release_word(word, self.installed);
             self.installed = 0;
         }
+    }
+
+    /// Consumes the borrow without releasing it, returning the exact installed
+    /// word and hazard-word pointer for a token-held release (C ABI attached
+    /// borrow). The caller must later call [`release_word`].
+    /// REQ: REQ-CORE-103, REQ-CORE-107.
+    #[must_use]
+    pub fn into_raw(self) -> (u64, *const HazardWord) {
+        let parts = (self.installed, self.hazard);
+        std::mem::forget(self);
+        parts
     }
 }
 
@@ -321,6 +332,18 @@ impl Drop for Borrow {
     fn drop(&mut self) {
         self.release();
     }
+}
+
+/// Clears an exact installed hazard word (the release half of [`Borrow`],
+/// exposed for the C ABI's token-held attached borrow). Safe no-op when the
+/// word changed (another owner/reclaimer already replaced it).
+/// REQ: REQ-CORE-103, REQ-CORE-107.
+pub fn release_word(hazard: &HazardWord, installed: u64) {
+    if installed == 0 {
+        return;
+    }
+    let empty = (installed >> 32 << 32) | u64::from(HAZARD_NONE);
+    hazard.compare_exchange(installed, empty);
 }
 
 /// Consumer acquisition steps 1-6 (hazard-protocol.md §Functions `acquire`).

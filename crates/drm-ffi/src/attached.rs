@@ -18,16 +18,17 @@ use core::ffi::c_char;
 use core::ptr;
 use std::time::Duration;
 
-use drm_core::channel::attached::AttachedChannel;
+use drm_core::channel::attached::{AttachedChannel, BorrowOutcome};
 use drm_core::channel::ccb::Expectation;
 use drm_core::channel::lifecycle::{
-    Consumer, LayoutSpec, Publisher, consumer_open, publisher_open,
+    Consumer, LayoutSpec, Publisher, consumer_open_registered, publisher_open,
 };
 use drm_core::channel::{ReadOutcome, ReaderState};
-use drm_core::shm::{FlockBackend, LockPaths, PosixShm, SegmentName};
+use drm_core::hazard::{HazardWord, release_word};
+use drm_core::shm::{FlockBackend, LockPaths, PosixShm, SegmentName, current_identity};
 use drm_types::Status;
 
-use crate::{drm_status, zero_out};
+use crate::{drm_borrow_view, drm_status, zero_out};
 
 /// Slot alignment these exports lay out and expect.
 const SLOT_ALIGN: u64 = 8;
@@ -39,22 +40,64 @@ pub const MODE_PUBLISHER: u8 = 1;
 /// Opaque attached-endpoint handle (opaque by design — REQ-BIND-004).
 pub enum drm_attached {}
 
+/// One outstanding token-held borrow on an attached consumer handle.
+/// REQ: REQ-CORE-107, REQ-CORE-103.
+struct OutstandingBorrow {
+    token: u32,
+    installed: u64,
+    hazard: *const HazardWord,
+    sequence: u64,
+    ack: bool,
+}
+
 /// Live endpoint behind a `drm_attached` handle.
 enum Endpoint {
     /// Holds segment authority for its lifetime.
     Publisher(Publisher),
     /// Read-only attachment plus the caller's cursor.
     Consumer {
-        /// The validated attachment.
+        /// The validated attachment (may hold a claimed consumer record).
         consumer: Consumer,
         /// Copy-form cursor state for `drm_attached_read_next`, created on first
         /// use from the attachment's epoch.
         state: Option<ReaderState>,
+        /// Claimed record index (`u32::MAX` when unregistered).
+        record_index: u32,
+        /// Outstanding zero-copy borrow, if any (one per consumer endpoint).
+        borrow: Option<OutstandingBorrow>,
     },
 }
 
 struct AttachedBox {
     endpoint: Endpoint,
+}
+
+impl Drop for AttachedBox {
+    fn drop(&mut self) {
+        release_outstanding_borrow(&mut self.endpoint);
+    }
+}
+
+/// Releases any outstanding token-held borrow (clears the exact hazard word and
+/// applies a pending required-sequential acknowledgement).
+/// REQ: REQ-CORE-107, REQ-CORE-103.
+fn release_outstanding_borrow(endpoint: &mut Endpoint) {
+    if let Endpoint::Consumer {
+        consumer,
+        record_index,
+        borrow,
+        ..
+    } = endpoint
+        && let Some(b) = borrow.take()
+    {
+        // SAFETY: hazard pointer has segment lifetime.
+        release_word(unsafe { &*b.hazard }, b.installed);
+        if b.ack
+            && let Ok(channel) = AttachedChannel::derive(consumer.mapping(), &consumer.view)
+        {
+            let _ = channel.ack_record(*record_index, b.sequence);
+        }
+    }
 }
 
 /// Reads a NUL-terminated C string as UTF-8.
@@ -92,6 +135,9 @@ fn expectation(
     depth: u64,
     pool: u64,
     overflow_policy: u8,
+    consumer_count: u32,
+    required_count: u32,
+    diagnostic_count: u32,
 ) -> Expectation {
     Expectation {
         schema_hash,
@@ -102,9 +148,9 @@ fn expectation(
         history_depth: depth,
         pool_size: pool,
         overflow_policy,
-        consumer_count: 1,
-        required_count: 0,
-        diagnostic_count: 0,
+        consumer_count,
+        required_count,
+        diagnostic_count,
     }
 }
 
@@ -159,6 +205,10 @@ pub unsafe extern "C" fn drm_attached_open(
             mode,
             timeout_ms,
             SLOT_ALIGN,
+            1,
+            0,
+            0,
+            0,
             out,
         )
     }
@@ -216,6 +266,73 @@ pub unsafe extern "C" fn drm_attached_open_aligned(
             mode,
             timeout_ms,
             align,
+            1,
+            0,
+            0,
+            0,
+            out,
+        )
+    }
+}
+
+/// Opens a segment with explicit registration/expectation counts and a consumer
+/// record index (Phase 2 attached safety): publishers declare
+/// `consumer_count`/`required_count`/`diagnostic_count`; consumers pass the same
+/// counts and `record_index` (`< consumer_count`) to claim one mapped consumer
+/// record. The claim's OS lock, hazard word, and acknowledgement floor are then
+/// active for borrows, required-ack reads, and `reject` publish gating.
+/// REQ: REQ-CORE-107, REQ-CORE-103, REQ-CORE-006.
+///
+/// # Safety
+/// As [`drm_attached_open_aligned`]; `out` is writable.
+#[must_use]
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn drm_attached_open_configured(
+    segment_name: *const c_char,
+    topic_name: *const c_char,
+    lock_dir: *const c_char,
+    schema_hash: *const u8,
+    layout_hash: *const u8,
+    topic_handle: u32,
+    sample_max: u64,
+    depth: u64,
+    pool: u64,
+    overflow_policy: u8,
+    mode: u8,
+    timeout_ms: u64,
+    slot_align: u64,
+    consumer_count: u32,
+    required_count: u32,
+    diagnostic_count: u32,
+    record_index: u32,
+    out: *mut *mut drm_attached,
+) -> drm_status {
+    let align = if slot_align == 0 {
+        SLOT_ALIGN
+    } else {
+        slot_align
+    };
+    // SAFETY: caller contract identical to this function's own.
+    unsafe {
+        open_impl(
+            segment_name,
+            topic_name,
+            lock_dir,
+            schema_hash,
+            layout_hash,
+            topic_handle,
+            sample_max,
+            depth,
+            pool,
+            overflow_policy,
+            mode,
+            timeout_ms,
+            align,
+            consumer_count,
+            required_count,
+            diagnostic_count,
+            record_index,
             out,
         )
     }
@@ -240,6 +357,10 @@ unsafe fn open_impl(
     mode: u8,
     timeout_ms: u64,
     slot_align: u64,
+    consumer_count: u32,
+    required_count: u32,
+    diagnostic_count: u32,
+    record_index: u32,
     out: *mut *mut drm_attached,
 ) -> drm_status {
     if let Err(status) = unsafe { zero_out(out) } {
@@ -260,6 +381,9 @@ unsafe fn open_impl(
             depth,
             pool,
             overflow_policy,
+            consumer_count,
+            required_count,
+            diagnostic_count,
         );
         let spec = LayoutSpec {
             flags: 0,
@@ -287,11 +411,24 @@ unsafe fn open_impl(
                 } else {
                     Some(Duration::from_millis(timeout_ms))
                 };
-                let consumer = consumer_open(&PosixShm, &segment, &expected, &spec, wait)?;
+                let locks = LockPaths::new(lock_dir);
+                let consumer = consumer_open_registered(
+                    &PosixShm,
+                    &FlockBackend,
+                    &locks.consumer(topic_handle, record_index),
+                    &segment,
+                    &expected,
+                    &spec,
+                    wait,
+                    record_index,
+                    current_identity(),
+                )?;
                 Ok(AttachedBox {
                     endpoint: Endpoint::Consumer {
                         consumer,
                         state: None,
+                        record_index,
+                        borrow: None,
                     },
                 })
             }
@@ -320,7 +457,12 @@ pub unsafe extern "C" fn drm_attached_close(handle: *mut drm_attached) -> drm_st
         return Status::InvalidArg.code();
     }
     // SAFETY: caller contract — handle from `drm_attached_open`.
-    drop(unsafe { Box::from_raw(handle.cast::<AttachedBox>()) });
+    let mut boxed = unsafe { Box::from_raw(handle.cast::<AttachedBox>()) };
+    release_outstanding_borrow(&mut boxed.endpoint);
+    if let Endpoint::Consumer { consumer, .. } = &mut boxed.endpoint {
+        let _ = consumer.close_claim();
+    }
+    drop(boxed);
     Status::Ok.code()
 }
 
@@ -402,14 +544,20 @@ pub unsafe extern "C" fn drm_attached_read_latest(
     };
     // SAFETY: caller contract — live handle.
     let boxed = unsafe { &mut *handle.cast::<AttachedBox>() };
-    let Endpoint::Consumer { consumer, state } = &mut boxed.endpoint else {
+    let Endpoint::Consumer {
+        consumer,
+        state,
+        record_index,
+        ..
+    } = &mut boxed.endpoint
+    else {
         return Status::Permission.code();
     };
     let Ok(channel) = AttachedChannel::derive(consumer.mapping(), &consumer.view) else {
         return Status::InvalidData.code();
     };
     let state = state.get_or_insert_with(|| channel.reader());
-    match channel.read_latest(state, dst) {
+    match channel.read_latest_acked(state, Some(*record_index), dst) {
         Ok(ReadOutcome::Sample) => {
             // SAFETY: caller contract — writable.
             unsafe { ptr::write(out_len, dst.len()) };
@@ -457,14 +605,20 @@ pub unsafe extern "C" fn drm_attached_read_next(
     };
     // SAFETY: caller contract — live handle.
     let boxed = unsafe { &mut *handle.cast::<AttachedBox>() };
-    let Endpoint::Consumer { consumer, state } = &mut boxed.endpoint else {
+    let Endpoint::Consumer {
+        consumer,
+        state,
+        record_index,
+        ..
+    } = &mut boxed.endpoint
+    else {
         return Status::Permission.code();
     };
     let Ok(channel) = AttachedChannel::derive(consumer.mapping(), &consumer.view) else {
         return Status::InvalidData.code();
     };
     let state = state.get_or_insert_with(|| channel.reader());
-    match channel.read_next(state, dst) {
+    match channel.read_next_acked(state, Some(*record_index), dst) {
         Ok(ReadOutcome::Sample) => {
             // SAFETY: caller contract — writable.
             unsafe { ptr::write(out_len, dst.len()) };
@@ -481,4 +635,219 @@ pub unsafe extern "C" fn drm_attached_read_next(
         Ok(ReadOutcome::WouldRetry) => Status::Retry.code(),
         Err(status) => status.code(),
     }
+}
+
+/// Zero-copy borrow of the newest committed sample through an attached consumer
+/// handle (Phase 2 scoped borrow). `out` receives a [`drm_borrow_view`] whose
+/// `data` is valid until [`drm_attached_borrow_release`] with the returned
+/// `token` (or until the handle closes, which releases it).
+/// REQ: REQ-CORE-107, REQ-CORE-103.
+///
+/// # Safety
+/// `handle` is live; `out` is writable for one `drm_borrow_view`.
+#[must_use]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn drm_attached_borrow_latest(
+    handle: *mut drm_attached,
+    out: *mut drm_borrow_view,
+) -> drm_status {
+    if out.is_null() {
+        return Status::InvalidArg.code();
+    }
+    // SAFETY: caller contract — writable.
+    unsafe {
+        ptr::write(
+            out,
+            drm_borrow_view {
+                data: ptr::null(),
+                len: 0,
+                sequence: 0,
+                token: 0,
+            },
+        );
+    }
+    if handle.is_null() {
+        return Status::InvalidArg.code();
+    }
+    // SAFETY: caller contract — live handle.
+    let boxed = unsafe { &mut *handle.cast::<AttachedBox>() };
+    let Endpoint::Consumer {
+        consumer,
+        state,
+        record_index,
+        borrow,
+    } = &mut boxed.endpoint
+    else {
+        return Status::Permission.code();
+    };
+    if borrow.is_some() {
+        return Status::Busy.code();
+    }
+    let Ok(channel) = AttachedChannel::derive(consumer.mapping(), &consumer.view) else {
+        return Status::InvalidData.code();
+    };
+    let Some(record) = consumer.record(*record_index) else {
+        return Status::InvalidData.code();
+    };
+    let state = state.get_or_insert_with(|| channel.reader());
+    match channel.borrow_latest(record, state) {
+        Ok(Some(b)) => {
+            let view = drm_borrow_view {
+                data: b.data.as_ptr().cast::<core::ffi::c_void>(),
+                len: b.data.len(),
+                sequence: b.sequence,
+                token: 1,
+            };
+            let sequence = b.sequence;
+            let (installed, hazard) = b.into_raw();
+            *borrow = Some(OutstandingBorrow {
+                token: 1,
+                installed,
+                hazard,
+                sequence,
+                ack: false,
+            });
+            // SAFETY: caller contract — writable.
+            unsafe { ptr::write(out, view) };
+            Status::Ok.code()
+        }
+        Ok(None) => Status::NoSample.code(),
+        Err(status) => status.code(),
+    }
+}
+
+/// Zero-copy sequential borrow after the consumer's cursor. On `DRM_OK`, `out`
+/// receives a [`drm_borrow_view`] valid until [`drm_attached_borrow_release`];
+/// `out_missed` is optional and receives a gap count on `DRM_ERR_GAP`.
+/// REQ: REQ-CORE-107, REQ-CORE-103, REQ-CORE-001.
+///
+/// # Safety
+/// As [`drm_attached_borrow_latest`]; `out_missed` is null or writable.
+#[must_use]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn drm_attached_borrow_next(
+    handle: *mut drm_attached,
+    out: *mut drm_borrow_view,
+    out_missed: *mut u64,
+) -> drm_status {
+    if out.is_null() {
+        return Status::InvalidArg.code();
+    }
+    // SAFETY: caller contract — writable.
+    unsafe {
+        ptr::write(
+            out,
+            drm_borrow_view {
+                data: ptr::null(),
+                len: 0,
+                sequence: 0,
+                token: 0,
+            },
+        );
+    }
+    if !out_missed.is_null() {
+        // SAFETY: caller contract — writable.
+        unsafe { ptr::write(out_missed, 0) };
+    }
+    if handle.is_null() {
+        return Status::InvalidArg.code();
+    }
+    // SAFETY: caller contract — live handle.
+    let boxed = unsafe { &mut *handle.cast::<AttachedBox>() };
+    let Endpoint::Consumer {
+        consumer,
+        state,
+        record_index,
+        borrow,
+    } = &mut boxed.endpoint
+    else {
+        return Status::Permission.code();
+    };
+    if borrow.is_some() {
+        return Status::Busy.code();
+    }
+    let Ok(channel) = AttachedChannel::derive(consumer.mapping(), &consumer.view) else {
+        return Status::InvalidData.code();
+    };
+    let Some(record) = consumer.record(*record_index) else {
+        return Status::InvalidData.code();
+    };
+    let state = state.get_or_insert_with(|| channel.reader());
+    match channel.borrow_next(record, *record_index, state) {
+        Ok(BorrowOutcome::Sample(b)) => {
+            let view = drm_borrow_view {
+                data: b.data.as_ptr().cast::<core::ffi::c_void>(),
+                len: b.data.len(),
+                sequence: b.sequence,
+                token: 1,
+            };
+            let sequence = b.sequence;
+            let (installed, hazard) = b.into_raw();
+            *borrow = Some(OutstandingBorrow {
+                token: 1,
+                installed,
+                hazard,
+                sequence,
+                ack: true,
+            });
+            // SAFETY: caller contract — writable.
+            unsafe { ptr::write(out, view) };
+            Status::Ok.code()
+        }
+        Ok(BorrowOutcome::Empty) => Status::NoSample.code(),
+        Ok(BorrowOutcome::Gap { missed }) => {
+            if !out_missed.is_null() {
+                // SAFETY: caller contract — writable.
+                unsafe { ptr::write(out_missed, missed) };
+            }
+            Status::Gap.code()
+        }
+        Ok(BorrowOutcome::WouldRetry) => Status::Retry.code(),
+        Err(status) => status.code(),
+    }
+}
+
+/// Releases a token-held attached borrow (clears the exact hazard word and
+/// applies a pending required-sequential acknowledgement).
+/// REQ: REQ-CORE-107, REQ-CORE-103.
+///
+/// # Safety
+/// `handle` is live; `token` must be the token from the matching borrow call.
+#[must_use]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn drm_attached_borrow_release(
+    handle: *mut drm_attached,
+    token: u32,
+) -> drm_status {
+    if handle.is_null() {
+        return Status::InvalidArg.code();
+    }
+    // SAFETY: caller contract — live handle.
+    let boxed = unsafe { &mut *handle.cast::<AttachedBox>() };
+    let Endpoint::Consumer {
+        consumer,
+        record_index,
+        borrow,
+        ..
+    } = &mut boxed.endpoint
+    else {
+        return Status::Permission.code();
+    };
+    let Some(b) = borrow.as_ref() else {
+        return Status::InvalidBorrow.code();
+    };
+    if b.token != token {
+        return Status::InvalidBorrow.code();
+    }
+    let Some(b) = borrow.take() else {
+        return Status::InvalidBorrow.code();
+    };
+    // SAFETY: hazard pointer has segment lifetime.
+    release_word(unsafe { &*b.hazard }, b.installed);
+    if b.ack
+        && let Ok(channel) = AttachedChannel::derive(consumer.mapping(), &consumer.view)
+    {
+        let _ = channel.ack_record(*record_index, b.sequence);
+    }
+    Status::Ok.code()
 }

@@ -54,6 +54,11 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::ptr;
 
+use drm_ffi::attached::{
+    drm_attached, drm_attached_borrow_latest, drm_attached_borrow_next,
+    drm_attached_borrow_release, drm_attached_close, drm_attached_open_configured,
+    drm_attached_publish, drm_attached_read_latest, drm_attached_read_next,
+};
 use drm_ffi::{
     drm_borrow_latest, drm_borrow_release, drm_borrow_view, drm_consumer, drm_consumer_close,
     drm_consumer_open, drm_context, drm_context_close, drm_context_open, drm_publish_copy,
@@ -464,6 +469,298 @@ impl Drop for BorrowGuard<'_> {
 
 /// Unit tests for the safe SDK: `cargo test -p drm sdk`.
 /// REQ: REQ-BIND-016, REQ-BIND-001, REQ-BIND-006.
+/// Configuration for opening a real shared-memory attached endpoint.
+/// REQ: REQ-CORE-107, REQ-BIND-013.
+pub struct AttachedConfig<'a> {
+    /// Segment name (e.g. `/drm.topic.<handle>`).
+    pub segment_name: &'a CStr,
+    /// Topic name (must match the publisher expectation).
+    pub topic_name: &'a CStr,
+    /// Lock directory used for publisher/consumer record locks.
+    pub lock_dir: &'a CStr,
+    /// Schema hash agreed by both sides.
+    pub schema_hash: [u8; 16],
+    /// Layout hash agreed by both sides.
+    pub layout_hash: [u8; 16],
+    /// Synthetic topic handle.
+    pub topic_handle: u32,
+    /// Payload capacity.
+    pub sample_max: u64,
+    /// History depth.
+    pub depth: u64,
+    /// Pool size (`>= depth + 1`).
+    pub pool: u64,
+    /// Overflow policy (`0` overwrite, `1` reject).
+    pub overflow_policy: u8,
+    /// Consumer attach wait in milliseconds.
+    pub timeout_ms: u64,
+    /// Payload-slot alignment (0 means fixed 8).
+    pub slot_align: u64,
+    /// Declared consumer-record count.
+    pub consumer_count: u32,
+    /// Declared required-sequential count (`<= consumer_count`).
+    pub required_count: u32,
+    /// Declared diagnostic-record count.
+    pub diagnostic_count: u32,
+}
+
+/// Opens an attached endpoint via `drm_attached_open_configured`.
+/// REQ: REQ-CORE-107.
+fn attached_open(
+    config: &AttachedConfig<'_>,
+    mode: u8,
+    record_index: u32,
+) -> Result<*mut drm_attached, Error> {
+    let mut raw: *mut drm_attached = ptr::null_mut();
+    // SAFETY: every pointer is valid for the call; `raw` is a valid out-param.
+    let code = unsafe {
+        drm_attached_open_configured(
+            config.segment_name.as_ptr(),
+            config.topic_name.as_ptr(),
+            config.lock_dir.as_ptr(),
+            config.schema_hash.as_ptr(),
+            config.layout_hash.as_ptr(),
+            config.topic_handle,
+            config.sample_max,
+            config.depth,
+            config.pool,
+            config.overflow_policy,
+            mode,
+            config.timeout_ms,
+            config.slot_align,
+            config.consumer_count,
+            config.required_count,
+            config.diagnostic_count,
+            record_index,
+            &raw mut raw,
+        )
+    };
+    check(code)?;
+    Ok(raw)
+}
+
+/// RAII owner of an attached shared-memory publisher endpoint.
+/// REQ: REQ-CORE-107, REQ-BIND-013.
+pub struct AttachedPublisher {
+    handle: *mut drm_attached,
+    _not_send_sync: NotSendSync,
+}
+
+impl AttachedPublisher {
+    /// Opens a segment as its single writer.
+    /// REQ: REQ-CORE-107.
+    ///
+    /// # Errors
+    /// Any non-`Ok` ABI status (e.g. `Permission` for a second live publisher).
+    pub fn open(config: &AttachedConfig<'_>) -> Result<Self, Error> {
+        Ok(Self {
+            handle: attached_open(config, 1, 0)?,
+            _not_send_sync: PhantomData,
+        })
+    }
+
+    /// Copy-publishes one canonical sample; returns its sequence.
+    /// REQ: REQ-CORE-102.
+    ///
+    /// # Errors
+    /// Any non-`Ok` ABI status (`InvalidArg`, `Busy`, `QueueFull`, …).
+    pub fn publish(&self, data: &[u8]) -> Result<u64, Error> {
+        let mut seq = 0_u64;
+        // SAFETY: live handle; `data` readable for its length; `seq` writable.
+        let code =
+            unsafe { drm_attached_publish(self.handle, data.as_ptr(), data.len(), &raw mut seq) };
+        check(code)?;
+        Ok(seq)
+    }
+}
+
+impl Drop for AttachedPublisher {
+    fn drop(&mut self) {
+        // SAFETY: live handle; no outstanding borrows.
+        let _ = unsafe { drm_attached_close(self.handle) };
+    }
+}
+
+/// RAII owner of an attached shared-memory consumer endpoint.
+/// REQ: REQ-CORE-107, REQ-CORE-103, REQ-BIND-013.
+pub struct AttachedConsumer {
+    handle: *mut drm_attached,
+    _not_send_sync: NotSendSync,
+}
+
+impl AttachedConsumer {
+    /// Attaches to an existing segment and claims `record_index`
+    /// (`< consumer_count`).
+    /// REQ: REQ-CORE-107, REQ-CORE-006.
+    ///
+    /// # Errors
+    /// Any non-`Ok` ABI status (`Busy` when the record lock is held, …).
+    pub fn open(config: &AttachedConfig<'_>, record_index: u32) -> Result<Self, Error> {
+        Ok(Self {
+            handle: attached_open(config, 0, record_index)?,
+            _not_send_sync: PhantomData,
+        })
+    }
+
+    /// Copy-reads the newest committed sample into `dst`.
+    /// REQ: REQ-CORE-103.
+    ///
+    /// # Errors
+    /// Any non-`Ok` ABI status (`NoSample` on an empty channel, …).
+    pub fn read_latest(&self, dst: &mut [u8]) -> Result<usize, Error> {
+        let mut out_len: usize = 0;
+        // SAFETY: live handle; `dst` writable for its length; out-param valid.
+        let code = unsafe {
+            drm_attached_read_latest(self.handle, dst.as_mut_ptr(), dst.len(), &raw mut out_len)
+        };
+        check(code)?;
+        Ok(out_len)
+    }
+
+    /// Copy-reads the next in-order sample; `Ok(None)` caught up.
+    /// REQ: REQ-CORE-103, REQ-CORE-001.
+    ///
+    /// # Errors
+    /// Any other non-`Ok` status.
+    pub fn read_next(&self, dst: &mut [u8]) -> Result<Option<ReadOutcome>, Error> {
+        let mut out_len: usize = 0;
+        let mut missed: u64 = 0;
+        // SAFETY: live handle; `dst` writable; out-params valid.
+        let code = unsafe {
+            drm_attached_read_next(
+                self.handle,
+                dst.as_mut_ptr(),
+                dst.len(),
+                &raw mut out_len,
+                &raw mut missed,
+            )
+        };
+        match Status::from_code(code) {
+            Some(Status::Ok) => Ok(Some(ReadOutcome::Sample { len: out_len })),
+            Some(Status::NoSample) => Ok(None),
+            Some(Status::Gap) => Ok(Some(ReadOutcome::Gap { missed })),
+            Some(status) => Err(Error::Status(status)),
+            None => Err(Error::UnknownStatus(code)),
+        }
+    }
+
+    /// Zero-copy borrow of the newest committed sample (hazard-protected).
+    /// REQ: REQ-CORE-103, REQ-BIND-001.
+    ///
+    /// # Errors
+    /// Any non-`Ok` status other than `NoSample` (which maps to `Ok(None)`).
+    pub fn borrow_latest(&self) -> Result<Option<AttachedBorrow<'_>>, Error> {
+        let mut view = drm_borrow_view {
+            data: ptr::null(),
+            len: 0,
+            sequence: 0,
+            token: 0,
+        };
+        // SAFETY: live handle; `view` valid out-param.
+        let code = unsafe { drm_attached_borrow_latest(self.handle, &raw mut view) };
+        match Status::from_code(code) {
+            Some(Status::Ok) => Ok(Some(AttachedBorrow {
+                consumer: self.handle,
+                data: view.data.cast::<u8>(),
+                len: view.len,
+                sequence: view.sequence,
+                token: view.token,
+                _chan: PhantomData,
+                _not_send_sync: PhantomData,
+            })),
+            Some(Status::NoSample) => Ok(None),
+            Some(status) => Err(Error::Status(status)),
+            None => Err(Error::UnknownStatus(code)),
+        }
+    }
+
+    /// Zero-copy sequential borrow after the consumer cursor.
+    /// REQ: REQ-CORE-103, REQ-CORE-001.
+    ///
+    /// # Errors
+    /// Any non-`Ok` status other than `NoSample`/`Gap`.
+    pub fn borrow_next(&self) -> Result<AttachedBorrowOutcome<'_>, Error> {
+        let mut view = drm_borrow_view {
+            data: ptr::null(),
+            len: 0,
+            sequence: 0,
+            token: 0,
+        };
+        let mut missed: u64 = 0;
+        // SAFETY: live handle; `view`/`missed` valid out-params.
+        let code = unsafe { drm_attached_borrow_next(self.handle, &raw mut view, &raw mut missed) };
+        match Status::from_code(code) {
+            Some(Status::Ok) => Ok(AttachedBorrowOutcome::Sample(AttachedBorrow {
+                consumer: self.handle,
+                data: view.data.cast::<u8>(),
+                len: view.len,
+                sequence: view.sequence,
+                token: view.token,
+                _chan: PhantomData,
+                _not_send_sync: PhantomData,
+            })),
+            Some(Status::NoSample) => Ok(AttachedBorrowOutcome::Empty),
+            Some(Status::Gap) => Ok(AttachedBorrowOutcome::Gap { missed }),
+            Some(status) => Err(Error::Status(status)),
+            None => Err(Error::UnknownStatus(code)),
+        }
+    }
+}
+
+impl Drop for AttachedConsumer {
+    fn drop(&mut self) {
+        // SAFETY: live handle; any borrow borrows `&self` and is already gone.
+        let _ = unsafe { drm_attached_close(self.handle) };
+    }
+}
+
+/// Outcome of an attached zero-copy sequential borrow.
+/// REQ: REQ-CORE-103.
+pub enum AttachedBorrowOutcome<'a> {
+    /// A hazard-protected borrowed sample.
+    Sample(AttachedBorrow<'a>),
+    /// Caught up / nothing new.
+    Empty,
+    /// Cursor lapped; exact missed count.
+    Gap {
+        /// Missed sequence count.
+        missed: u64,
+    },
+}
+
+/// Transient, hazard-protected view of one attached sample; releases on drop.
+/// REQ: REQ-CORE-103, REQ-BIND-016.
+pub struct AttachedBorrow<'a> {
+    consumer: *mut drm_attached,
+    data: *const u8,
+    len: usize,
+    /// Sequence number of the borrowed sample.
+    pub sequence: u64,
+    token: u32,
+    _chan: PhantomData<&'a AttachedConsumer>,
+    _not_send_sync: NotSendSync,
+}
+
+impl AttachedBorrow<'_> {
+    /// Borrowed payload bytes, tied to `&self`.
+    /// REQ: REQ-BIND-001.
+    #[must_use]
+    pub fn payload(&self) -> &[u8] {
+        if self.len == 0 {
+            return &[];
+        }
+        // SAFETY: data is valid for `len` bytes until this guard drops.
+        unsafe { core::slice::from_raw_parts(self.data, self.len) }
+    }
+}
+
+impl Drop for AttachedBorrow<'_> {
+    fn drop(&mut self) {
+        // SAFETY: token from the matching borrow call on this live handle.
+        let _ = unsafe { drm_attached_borrow_release(self.consumer, self.token) };
+    }
+}
+
 #[cfg(test)]
 mod sdk {
     use drm_ffi::ENDPOINT_SAMPLE_MAX;

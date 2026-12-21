@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from . import _native
 from ._native import ContractError, Copy, DrmError, GapError
+from .attached import AttachedConfig, AttachedConsumer, AttachedCopy, AttachedPublisher
 
 __all__ = [
     "Context",
@@ -23,6 +24,10 @@ __all__ = [
     "ContractError",
     "DrmError",
     "GapError",
+    "AttachedConfig",
+    "AttachedConsumer",
+    "AttachedCopy",
+    "AttachedPublisher",
     "abi_version",
 ]
 

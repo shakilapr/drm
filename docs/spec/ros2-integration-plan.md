@@ -19,7 +19,7 @@ Status legend: `done` · `in progress` · `pending`.
 |---|---|---|
 | 0 | Build correctness: change detection + non-vacuous gates + an integration fixture | `done` |
 | 1 | Deployment-to-runtime provisioning: two separately built processes connect from generated configuration | `done` |
-| 2 | Complete attached-channel bindings and safety (C, C++, Rust, Python) | `pending` |
+| 2 | Complete attached-channel bindings and safety (C, C++, Rust, Python) | `done` |
 | 3 | First ROS 2 bridge MVP (generic serialized publish/subscribe) | `done` |
 | 4 | Native bounded composite types (records, arrays of records, arrays of strings) | `done` |
 | 5 | Typed ROS ↔ DRM conversion (build-time translator) | `done` |
@@ -88,20 +88,22 @@ retains, and `examples/mixed_robot` declares `control/target` under the default
 explicit `@history` rather than asserting an in-order replay the example's own
 policy does not promise.
 
-## Phase 2 — Complete attached-channel bindings and safety — `pending`
+## Phase 2 — Complete attached-channel bindings and safety — `done`
 
-| Task | Requirement |
-|---|---|
-| Typed attached endpoints | generated code uses real shared-memory channels, not process-local stubs |
-| Consumer hazards | correct registration, borrow protection, release |
-| Required acknowledgements | declared acknowledgement-floor behaviour implemented |
-| C ABI | stable handles, error codes, ownership rules |
-| C++ and Rust | safe typed copy operations; scoped borrows only where proven safe |
-| Python | owned copies, consistent with the architecture |
+| Task | Requirement | Evidence |
+|---|---|---|
+| Typed attached endpoints | generated code uses real shared-memory channels, not process-local stubs | node facades emit `publish_attached_*` / `read_attached_*` in C, C++, Rust, Python over `drm_attached_*`; `codegen_all::gen_*_node_*` compile/import checks |
+| Consumer hazards | correct registration, borrow protection, release | `channel::record::MappedConsumerRec` (40-byte wire layout), `consumer_open_registered`, `AttachedBorrow`; `attached_borrow_hazard_and_claim_lifecycle` (`crates/drm-core/tests/attached_safety.rs`) |
+| Required acknowledgements | declared acknowledgement-floor behaviour implemented | `ack_record` / `read_*_acked` / `reject` gate over mapped records; `attached_required_ack_gates_reject_publish` |
+| C ABI | stable handles, error codes, ownership rules | append-only `drm_attached_open_configured`, `_borrow_latest`, `_borrow_next`, `_borrow_release` in `drm.h`; `attached_abi_configured_borrow_and_required_ack` (`crates/drm-ffi/tests/attached_abi.rs`) |
+| C++ and Rust | safe typed copy operations; scoped borrows only where proven safe | `drm::AttachedPublisher`/`AttachedConsumer`/`AttachedBorrow` (C++ RAII, Rust `!Send + !Sync` guard with `Drop` release) |
+| Python | owned copies, consistent with the architecture | `drm.AttachedPublisher`/`AttachedConsumer` returning `AttachedCopy` (ctypes over the cdylib; `tests/test_attached.py`) |
 
 The attached API stays copy-capable even where zero-copy borrowing exists.
 Concurrency safety (reuse races, process crashes, publisher restarts) is this
-phase's exit gate; Phase 1's round trip is not evidence of it.
+phase's exit gate; Phase 1's round trip is not evidence of it. Acknowledge floor
+overflow returns `SequenceExhausted` (`record::MappedConsumerRec::ack_completed`),
+and a clean close with a live borrow returns `Busy`.
 
 ## Phase 3 — First ROS 2 bridge — `done`
 

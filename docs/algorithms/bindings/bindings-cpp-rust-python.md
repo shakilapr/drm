@@ -132,6 +132,19 @@ The types layer is shared by every node using the topic (codegen-invalidation.md
 
 *Interop matrix (all cells, Phase 20–22 gates):* publisher/consumer in every language pair over fixed + variable topics on golden fixtures — byte identity (canon-codec I1).
 
+*Attached shared-memory endpoints (Phase 2):* each binding exposes a real
+segment endpoint over `drm_attached_*` in addition to the in-process context
+endpoint — C++ `drm::AttachedPublisher` / `drm::AttachedConsumer` (move-only
+RAII; `AttachedBorrow` releases its token in the destructor), Rust
+`drm::AttachedPublisher` / `drm::AttachedConsumer` / `AttachedBorrow` (borrow
+tied to the consumer lifetime, `!Send + !Sync`), and Python
+`drm.AttachedPublisher` / `drm.AttachedConsumer` (owned `AttachedCopy` reads,
+ctypes over the cdylib). Generated node facades emit `publish_attached_*` and
+`read_attached_*` wrappers in C, C++, Rust, and Python that encode/decode the
+typed schema over those real shared-memory handles. Required-sequential
+consumers acknowledge on release/copy read and gate `reject` publish retirement.
+REQ: REQ-CORE-103, REQ-CORE-107.
+
 ## Edge Cases & Errors
 
 | Case | Result |

@@ -29,6 +29,7 @@
 
 #include <drm/drm.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -262,6 +263,181 @@ inline std::optional<Consumer> Context::open_consumer(std::uint32_t topic_id) no
     }
     return Consumer{handle};
 }
+
+
+/*
+ * Attached shared-memory endpoint configuration (Phase 2). Both sides agree on
+ * the segment/topic/locks, hashes, sizes, overflow policy, alignment, and the
+ * declared consumer/required/diagnostic record counts.
+ * REQ: REQ-CORE-107, REQ-CORE-103.
+ */
+struct AttachedConfig {
+    const char *segment_name = nullptr;
+    const char *topic_name = nullptr;
+    const char *lock_dir = nullptr;
+    std::array<std::uint8_t, 16> schema_hash{};
+    std::array<std::uint8_t, 16> layout_hash{};
+    std::uint32_t topic_handle = 0;
+    std::uint64_t sample_max = 0;
+    std::uint64_t depth = 0;
+    std::uint64_t pool = 0;
+    std::uint8_t overflow_policy = 0;
+    std::uint64_t timeout_ms = 0;
+    std::uint64_t slot_align = 0;
+    std::uint32_t consumer_count = 1;
+    std::uint32_t required_count = 0;
+    std::uint32_t diagnostic_count = 0;
+};
+
+class AttachedPublisher;
+class AttachedConsumer;
+
+/* Move-only RAII guard over an attached token-held borrow. REQ: REQ-CORE-103. */
+class [[nodiscard]] AttachedBorrow {
+  public:
+    AttachedBorrow() noexcept = default;
+    AttachedBorrow(AttachedBorrow &&other) noexcept
+        : view_(other.view_), chan_(std::exchange(other.chan_, nullptr)) {
+        other.view_.token = 0;
+    }
+    AttachedBorrow &operator=(AttachedBorrow &&) = delete;
+    AttachedBorrow(const AttachedBorrow &) = delete;
+    AttachedBorrow &operator=(const AttachedBorrow &) = delete;
+    ~AttachedBorrow() noexcept {
+        if (view_.token != 0 && chan_ != nullptr) {
+            (void)drm_attached_borrow_release(chan_, view_.token);
+        }
+    }
+    [[nodiscard]] std::span<const std::uint8_t> bytes() const noexcept {
+        return {static_cast<const std::uint8_t *>(view_.data), view_.len};
+    }
+    [[nodiscard]] std::size_t size() const noexcept { return view_.len; }
+    [[nodiscard]] std::uint64_t sequence() const noexcept { return view_.sequence; }
+    [[nodiscard]] std::uint32_t token() const noexcept { return view_.token; }
+    [[nodiscard]] explicit operator bool() const noexcept { return view_.token != 0; }
+    AttachedBorrow(drm_attached *chan, const drm_borrow_view &view) noexcept
+        : view_(view), chan_(chan) {}
+
+  private:
+    drm_borrow_view view_{};
+    drm_attached *chan_ = nullptr;
+};
+
+/* Move-only RAII owner of an attached publisher endpoint. REQ: REQ-CORE-107. */
+class AttachedPublisher {
+  public:
+    AttachedPublisher() noexcept = default;
+    AttachedPublisher(AttachedPublisher &&other) noexcept
+        : pub_(std::exchange(other.pub_, nullptr)) {}
+    AttachedPublisher &operator=(AttachedPublisher &&other) noexcept {
+        if (this != &other) {
+            reset();
+            pub_ = std::exchange(other.pub_, nullptr);
+        }
+        return *this;
+    }
+    AttachedPublisher(const AttachedPublisher &) = delete;
+    AttachedPublisher &operator=(const AttachedPublisher &) = delete;
+    ~AttachedPublisher() noexcept { reset(); }
+
+    [[nodiscard]] static std::optional<AttachedPublisher>
+    open(const AttachedConfig &cfg) noexcept {
+        drm_attached *handle = nullptr;
+        if (drm_attached_open_configured(
+                cfg.segment_name, cfg.topic_name, cfg.lock_dir, cfg.schema_hash.data(),
+                cfg.layout_hash.data(), cfg.topic_handle, cfg.sample_max, cfg.depth, cfg.pool,
+                cfg.overflow_policy, /*mode=publisher*/ 1, cfg.timeout_ms, cfg.slot_align,
+                cfg.consumer_count, cfg.required_count, cfg.diagnostic_count, 0, &handle) !=
+            DRM_OK) {
+            return std::nullopt;
+        }
+        return AttachedPublisher{handle};
+    }
+
+    [[nodiscard]] drm_attached *get() const noexcept { return pub_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return pub_ != nullptr; }
+    [[nodiscard]] drm_status publish(std::span<const std::uint8_t> bytes) const noexcept {
+        return drm_attached_publish(pub_, bytes.data(), bytes.size(), nullptr);
+    }
+    [[nodiscard]] drm_status publish(const std::uint8_t *data, std::size_t len) const noexcept {
+        return drm_attached_publish(pub_, data, len, nullptr);
+    }
+
+  private:
+    explicit AttachedPublisher(drm_attached *handle) noexcept : pub_(handle) {}
+    void reset() noexcept {
+        if (pub_ != nullptr) {
+            (void)drm_attached_close(pub_);
+            pub_ = nullptr;
+        }
+    }
+    drm_attached *pub_ = nullptr;
+};
+
+/* Move-only RAII owner of an attached consumer endpoint. REQ: REQ-CORE-107. */
+class AttachedConsumer {
+  public:
+    AttachedConsumer() noexcept = default;
+    AttachedConsumer(AttachedConsumer &&other) noexcept
+        : con_(std::exchange(other.con_, nullptr)) {}
+    AttachedConsumer &operator=(AttachedConsumer &&other) noexcept {
+        if (this != &other) {
+            reset();
+            con_ = std::exchange(other.con_, nullptr);
+        }
+        return *this;
+    }
+    AttachedConsumer(const AttachedConsumer &) = delete;
+    AttachedConsumer &operator=(const AttachedConsumer &) = delete;
+    ~AttachedConsumer() noexcept { reset(); }
+
+    [[nodiscard]] static std::optional<AttachedConsumer>
+    open(const AttachedConfig &cfg, std::uint32_t record_index = 0) noexcept {
+        drm_attached *handle = nullptr;
+        if (drm_attached_open_configured(
+                cfg.segment_name, cfg.topic_name, cfg.lock_dir, cfg.schema_hash.data(),
+                cfg.layout_hash.data(), cfg.topic_handle, cfg.sample_max, cfg.depth, cfg.pool,
+                cfg.overflow_policy, /*mode=consumer*/ 0, cfg.timeout_ms, cfg.slot_align,
+                cfg.consumer_count, cfg.required_count, cfg.diagnostic_count, record_index,
+                &handle) != DRM_OK) {
+            return std::nullopt;
+        }
+        return AttachedConsumer{handle};
+    }
+
+    [[nodiscard]] drm_attached *get() const noexcept { return con_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return con_ != nullptr; }
+
+    [[nodiscard]] std::optional<std::size_t>
+    read_latest(std::span<std::uint8_t> buf) const noexcept {
+        std::size_t out_len = 0;
+        if (drm_attached_read_latest(con_, buf.data(), buf.size(), &out_len) != DRM_OK) {
+            return std::nullopt;
+        }
+        return out_len;
+    }
+
+    [[nodiscard]] std::optional<AttachedBorrow> borrow_latest() const noexcept {
+        if (con_ == nullptr) {
+            return std::nullopt;
+        }
+        drm_borrow_view view{};
+        if (drm_attached_borrow_latest(con_, &view) != DRM_OK) {
+            return std::nullopt;
+        }
+        return std::optional<AttachedBorrow>{std::in_place, con_, view};
+    }
+
+  private:
+    explicit AttachedConsumer(drm_attached *handle) noexcept : con_(handle) {}
+    void reset() noexcept {
+        if (con_ != nullptr) {
+            (void)drm_attached_close(con_);
+            con_ = nullptr;
+        }
+    }
+    drm_attached *con_ = nullptr;
+};
 
 } // namespace drm
 

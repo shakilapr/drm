@@ -18,9 +18,12 @@ use std::ptr;
 
 use drm_core::shm::{PosixShm, SegmentName, ShmBackend};
 use drm_ffi::attached::{
-    drm_attached, drm_attached_close, drm_attached_open, drm_attached_open_aligned,
-    drm_attached_publish, drm_attached_read_latest, drm_attached_read_next,
+    drm_attached, drm_attached_borrow_latest, drm_attached_borrow_next,
+    drm_attached_borrow_release, drm_attached_close, drm_attached_open, drm_attached_open_aligned,
+    drm_attached_open_configured, drm_attached_publish, drm_attached_read_latest,
+    drm_attached_read_next,
 };
+use drm_ffi::drm_borrow_view;
 
 /// Success code documented in `drm.h`.
 const DRM_OK: i32 = 0;
@@ -247,6 +250,166 @@ fn attached_abi_aligned_segment_round_trip() {
             "a fixed-8 consumer must refuse an align-4 segment"
         );
         assert!(wrong.is_null(), "a refused open leaves the handle null");
+
+        assert_eq!(drm_attached_close(consumer), DRM_OK);
+        assert_eq!(drm_attached_close(publisher), DRM_OK);
+    }
+    let _ = PosixShm.unlink(&seg);
+}
+
+/// `REQ-CORE-107`, `REQ-CORE-103`, `REQ-CORE-040` — Phase 2 attached safety via
+/// the C ABI: configured counts, mapped record claim, token-held zero-copy
+/// borrow (hazard-protected), release, and reject gating on required-ack floor.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn attached_abi_configured_borrow_and_required_ack() {
+    const QHANDLE: u32 = HANDLE + 7;
+    const QUEUE_FULL: i32 = -5;
+    const INVALID_BORROW: i32 = -13;
+    let name = format!("/drm.attached.abi.phase2.{}", std::process::id());
+    let cname = std::ffi::CString::new(name.clone()).expect("segment name");
+    let lock_dir = format!("/tmp/drm-attached-abi-locks-p2-{}", std::process::id());
+    std::fs::create_dir_all(&lock_dir).expect("lock dir");
+    let clock_dir = std::ffi::CString::new(lock_dir).expect("lock dir cstr");
+    let seg = SegmentName::new(&name).expect("segment name");
+    let _ = PosixShm.unlink(&seg);
+    let locks = clock_dir.as_ptr();
+    let hashes = [9_u8; 16];
+
+    // SAFETY: test scaffolding over the exported C ABI; every pointer is valid.
+    unsafe {
+        let mut publisher: *mut drm_attached = ptr::null_mut();
+        let rc = drm_attached_open_configured(
+            cname.as_ptr(),
+            c"drm/attached/abi".as_ptr(),
+            locks,
+            hashes.as_ptr(),
+            hashes.as_ptr(),
+            QHANDLE,
+            SAMPLE_MAX,
+            DEPTH,
+            POOL,
+            /*overflow_policy=reject*/ 1,
+            /*mode=publisher*/ 1,
+            1_000,
+            8,
+            /*consumer_count*/ 1,
+            /*required_count*/ 1,
+            /*diagnostic_count*/ 0,
+            /*record_index*/ 0,
+            &raw mut publisher,
+        );
+        assert_eq!(rc, DRM_OK, "configured publisher open");
+
+        for n in 0u64..DEPTH {
+            let mut payload = [0_u8; SAMPLE_MAX as usize];
+            payload[..8].copy_from_slice(&n.to_le_bytes());
+            let rc =
+                drm_attached_publish(publisher, payload.as_ptr(), payload.len(), ptr::null_mut());
+            assert_eq!(rc, DRM_OK, "publish {n}");
+        }
+        let mut payload = [0_u8; SAMPLE_MAX as usize];
+        payload[..8].copy_from_slice(&DEPTH.to_le_bytes());
+        let rc = drm_attached_publish(publisher, payload.as_ptr(), payload.len(), ptr::null_mut());
+        assert_eq!(
+            rc, QUEUE_FULL,
+            "reject gated by unacknowledged required seq"
+        );
+
+        let mut consumer: *mut drm_attached = ptr::null_mut();
+        let rc = drm_attached_open_configured(
+            cname.as_ptr(),
+            c"drm/attached/abi".as_ptr(),
+            locks,
+            hashes.as_ptr(),
+            hashes.as_ptr(),
+            QHANDLE,
+            SAMPLE_MAX,
+            DEPTH,
+            POOL,
+            1,
+            /*mode=consumer*/ 0,
+            1_000,
+            8,
+            1,
+            1,
+            0,
+            0,
+            &raw mut consumer,
+        );
+        assert_eq!(rc, DRM_OK, "configured consumer open");
+
+        // Sequential borrow from a fresh cursor starts at the oldest retained
+        // sample (seq 0) and acknowledges only after release.
+        let mut next = drm_borrow_view {
+            data: ptr::null(),
+            len: 0,
+            sequence: 0,
+            token: 0,
+        };
+        let mut missed = 0u64;
+        let rc = drm_attached_borrow_next(consumer, &raw mut next, &raw mut missed);
+        assert_eq!(rc, DRM_OK, "borrow_next");
+        assert_eq!(next.sequence, 0);
+        assert_eq!(next.len, SAMPLE_MAX as usize);
+        assert_ne!(next.token, 0);
+        let head = std::slice::from_raw_parts(next.data.cast::<u8>(), 8);
+        assert_eq!(u64::from_le_bytes(head.try_into().expect("head")), 0);
+
+        // A second borrow while one is outstanding is Busy.
+        let mut view = drm_borrow_view {
+            data: ptr::null(),
+            len: 0,
+            sequence: 0,
+            token: 0,
+        };
+        assert_eq!(
+            drm_attached_borrow_latest(consumer, &raw mut view),
+            -11,
+            "busy on second borrow"
+        );
+        // Wrong token release is refused; the borrow still holds the ack gate.
+        assert_eq!(
+            drm_attached_borrow_release(consumer, next.token + 1),
+            INVALID_BORROW
+        );
+        // Still gated while borrowed (ack floor not yet raised).
+        assert_eq!(
+            drm_attached_publish(publisher, payload.as_ptr(), payload.len(), ptr::null_mut()),
+            QUEUE_FULL,
+            "borrow does not ack before release"
+        );
+        assert_eq!(drm_attached_borrow_release(consumer, next.token), DRM_OK);
+        assert_eq!(
+            drm_attached_borrow_release(consumer, next.token),
+            INVALID_BORROW
+        );
+
+        // Release acknowledged seq 0 ⇒ publish retires 0 and succeeds.
+        let rc = drm_attached_publish(publisher, payload.as_ptr(), payload.len(), ptr::null_mut());
+        assert_eq!(rc, DRM_OK, "publish after ack");
+        // Next retirement (seq 1) is gated again.
+        payload[..8].copy_from_slice(&(DEPTH + 1).to_le_bytes());
+        assert_eq!(
+            drm_attached_publish(publisher, payload.as_ptr(), payload.len(), ptr::null_mut()),
+            QUEUE_FULL
+        );
+
+        // Borrow latest zero-copy now returns the newest committed sample.
+        let mut view = drm_borrow_view {
+            data: ptr::null(),
+            len: 0,
+            sequence: 0,
+            token: 0,
+        };
+        let rc = drm_attached_borrow_latest(consumer, &raw mut view);
+        assert_eq!(rc, DRM_OK, "borrow_latest");
+        assert_eq!(view.sequence, DEPTH);
+        assert_eq!(view.len, SAMPLE_MAX as usize);
+        assert_ne!(view.token, 0);
+        let head = std::slice::from_raw_parts(view.data.cast::<u8>(), 8);
+        assert_eq!(u64::from_le_bytes(head.try_into().expect("head")), DEPTH);
+        assert_eq!(drm_attached_borrow_release(consumer, view.token), DRM_OK);
 
         assert_eq!(drm_attached_close(consumer), DRM_OK);
         assert_eq!(drm_attached_close(publisher), DRM_OK);

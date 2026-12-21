@@ -171,6 +171,31 @@ drm_status drm_attached_read_latest(drm_attached *handle, uint8_t *buf, size_t c
 drm_status drm_attached_read_next(drm_attached *handle, uint8_t *buf, size_t cap, size_t *out_len,
                                   uint64_t *out_missed);
 
+/* Attached safety (Phase 2): declare consumer/required/diagnostic counts and
+ * claim one mapped consumer record (`record_index < consumer_count`). Consumers
+ * use `record_index` for hazard-protected borrows and required-ack floors. */
+drm_status drm_attached_open_configured(const char *segment_name, const char *topic_name,
+                                        const char *lock_dir, const uint8_t *schema_hash,
+                                        const uint8_t *layout_hash, uint32_t topic_handle,
+                                        uint64_t sample_max, uint64_t depth, uint64_t pool,
+                                        uint8_t overflow_policy, uint8_t mode, uint64_t timeout_ms,
+                                        uint64_t slot_align, uint32_t consumer_count,
+                                        uint32_t required_count, uint32_t diagnostic_count,
+                                        uint32_t record_index, drm_attached **out);
+
+/* Zero-copy borrow of the newest committed sample; `out` is valid until
+ * drm_attached_borrow_release with the returned token (or handle close). */
+drm_status drm_attached_borrow_latest(drm_attached *handle, drm_borrow_view *out);
+
+/* Zero-copy sequential borrow after the consumer's cursor; `out_missed` is
+ * optional and receives the gap count on DRM_ERR_GAP. */
+drm_status drm_attached_borrow_next(drm_attached *handle, drm_borrow_view *out,
+                                    uint64_t *out_missed);
+
+/* Release a token-held attached borrow (clears its hazard word and applies a
+ * pending required-sequential acknowledgement). */
+drm_status drm_attached_borrow_release(drm_attached *handle, uint32_t token);
+
 #ifdef __cplusplus
 }
 #endif

@@ -937,6 +937,7 @@ fn topic_c(topic: &str, entry: &TopicEntry) -> String {
 /// Renders a node-scoped C API header: includes only the node's declared topic
 /// headers and exposes typed publish/read wrappers (the sole endpoint layer).
 /// REQ: REQ-TOOL-028, REQ-BIND-012.
+#[allow(clippy::too_many_lines)]
 fn node_c(name: &str, entry: &NodeEntry, model: &WorkspaceModel) -> String {
     let p = c_ident(name);
     let mut s = String::new();
@@ -977,6 +978,21 @@ fn node_c(name: &str, entry: &NodeEntry, model: &WorkspaceModel) -> String {
         let _ = writeln!(s, "    if (n == 0u) {{ return DRM_ERR_INVALID_DATA; }}");
         let _ = writeln!(s, "    return drm_publish_copy(pub, buf, n);");
         let _ = writeln!(s, "}}");
+        // Typed attached (real shared-memory) endpoint over `drm_attached`.
+        // REQ: REQ-CORE-107, REQ-BIND-012.
+        let _ = writeln!(
+            s,
+            "static inline drm_status {p}_attached_publish_{tp}(drm_attached *pub, const {tp} *v) {{"
+        );
+        let _ = writeln!(
+            s,
+            "    uint8_t buf[{}_SAMPLE_MAX];",
+            tp.to_ascii_uppercase()
+        );
+        let _ = writeln!(s, "    size_t n = {tp}_encode(v, buf, sizeof buf);");
+        let _ = writeln!(s, "    if (n == 0u) {{ return DRM_ERR_INVALID_DATA; }}");
+        let _ = writeln!(s, "    return drm_attached_publish(pub, buf, n, 0);");
+        let _ = writeln!(s, "}}");
     }
     for topic in &entry.consumes {
         if !model.topics.contains_key(topic) {
@@ -996,6 +1012,29 @@ fn node_c(name: &str, entry: &NodeEntry, model: &WorkspaceModel) -> String {
         let _ = writeln!(
             s,
             "    drm_status st = drm_read_latest(con, buf, sizeof buf, &n);"
+        );
+        let _ = writeln!(s, "    if (st != DRM_OK) {{ return st; }}");
+        let _ = writeln!(
+            s,
+            "    if ({tp}_decode(out, buf, n) == 0u) {{ return DRM_ERR_INVALID_DATA; }}"
+        );
+        let _ = writeln!(s, "    return DRM_OK;");
+        let _ = writeln!(s, "}}");
+        // Typed attached (real shared-memory) read over `drm_attached`.
+        // REQ: REQ-CORE-107, REQ-BIND-012.
+        let _ = writeln!(
+            s,
+            "static inline drm_status {p}_attached_read_{tp}(drm_attached *con, {tp} *out) {{"
+        );
+        let _ = writeln!(
+            s,
+            "    uint8_t buf[{}_SAMPLE_MAX];",
+            tp.to_ascii_uppercase()
+        );
+        let _ = writeln!(s, "    size_t n = 0u;");
+        let _ = writeln!(
+            s,
+            "    drm_status st = drm_attached_read_latest(con, buf, sizeof buf, &n);"
         );
         let _ = writeln!(s, "    if (st != DRM_OK) {{ return st; }}");
         let _ = writeln!(
@@ -1245,6 +1284,17 @@ fn node_cpp(name: &str, entry: &NodeEntry, model: &WorkspaceModel) -> String {
         let _ = writeln!(s, "    if (n == 0u) {{ return DRM_ERR_INVALID_DATA; }}");
         let _ = writeln!(s, "    return pub.publish(buf, n);");
         let _ = writeln!(s, "}}");
+        // Typed attached endpoint over `drm::AttachedPublisher`.
+        // REQ: REQ-CORE-107, REQ-BIND-012.
+        let _ = writeln!(
+            s,
+            "inline drm_status publish_attached_{tp}(const drm::AttachedPublisher& pub, const {tp}::{tt}& v) {{"
+        );
+        let _ = writeln!(s, "    std::uint8_t buf[{tp}::SAMPLE_MAX];");
+        let _ = writeln!(s, "    std::size_t n = {tp}::encode(v, buf, sizeof buf);");
+        let _ = writeln!(s, "    if (n == 0u) {{ return DRM_ERR_INVALID_DATA; }}");
+        let _ = writeln!(s, "    return pub.publish(buf, n);");
+        let _ = writeln!(s, "}}");
     }
     for topic in &entry.consumes {
         if !model.topics.contains_key(topic) {
@@ -1255,6 +1305,25 @@ fn node_cpp(name: &str, entry: &NodeEntry, model: &WorkspaceModel) -> String {
         let _ = writeln!(
             s,
             "inline std::optional<{tp}::{tt}> read_{tp}(const drm::Consumer& con) {{"
+        );
+        let _ = writeln!(s, "    std::uint8_t buf[{tp}::SAMPLE_MAX];");
+        let _ = writeln!(
+            s,
+            "    std::optional<std::size_t> n = con.read_latest(buf);"
+        );
+        let _ = writeln!(s, "    if (!n.has_value()) {{ return std::nullopt; }}");
+        let _ = writeln!(s, "    {tp}::{tt} out{{}};");
+        let _ = writeln!(
+            s,
+            "    if ({tp}::decode(&out, buf, *n) == 0u) {{ return std::nullopt; }}"
+        );
+        let _ = writeln!(s, "    return out;");
+        let _ = writeln!(s, "}}");
+        // Typed attached read over `drm::AttachedConsumer`.
+        // REQ: REQ-CORE-107, REQ-BIND-012.
+        let _ = writeln!(
+            s,
+            "inline std::optional<{tp}::{tt}> read_attached_{tp}(const drm::AttachedConsumer& con) {{"
         );
         let _ = writeln!(s, "    std::uint8_t buf[{tp}::SAMPLE_MAX];");
         let _ = writeln!(
@@ -1996,6 +2065,19 @@ fn node_rust(name: &str, entry: &NodeEntry, model: &WorkspaceModel) -> String {
         );
         let _ = writeln!(s, "    publisher.publish(&buf[..n])");
         let _ = writeln!(s, "}}");
+        // Typed attached endpoint over `drm::AttachedPublisher` (real SHM).
+        // REQ: REQ-CORE-107, REQ-BIND-012.
+        let _ = writeln!(
+            s,
+            "pub fn publish_attached_{tp}(publisher: &drm::AttachedPublisher, v: &{tt}) -> Result<u64, drm::Error> {{"
+        );
+        let _ = writeln!(s, "    let mut buf = [0u8; {tp}::SAMPLE_MAX];");
+        let _ = writeln!(
+            s,
+            "    let n = {tp}_encode(v, &mut buf).ok_or(drm::Error::InvalidData)?;"
+        );
+        let _ = writeln!(s, "    publisher.publish(&buf[..n])");
+        let _ = writeln!(s, "}}");
     }
     for topic in &entry.consumes {
         if !model.topics.contains_key(topic) {
@@ -2006,6 +2088,16 @@ fn node_rust(name: &str, entry: &NodeEntry, model: &WorkspaceModel) -> String {
         let _ = writeln!(
             s,
             "pub fn read_{tp}(consumer: &drm::Consumer) -> Result<Option<{tt}>, drm::Error> {{"
+        );
+        let _ = writeln!(s, "    let mut buf = [0u8; {tp}::SAMPLE_MAX];");
+        let _ = writeln!(s, "    let n = consumer.read_latest(&mut buf)?;");
+        let _ = writeln!(s, "    Ok(super::{tp}::decode(&buf[..n]))");
+        let _ = writeln!(s, "}}");
+        // Typed attached read over `drm::AttachedConsumer` (real SHM).
+        // REQ: REQ-CORE-107, REQ-BIND-012.
+        let _ = writeln!(
+            s,
+            "pub fn read_attached_{tp}(consumer: &drm::AttachedConsumer) -> Result<Option<{tt}>, drm::Error> {{"
         );
         let _ = writeln!(s, "    let mut buf = [0u8; {tp}::SAMPLE_MAX];");
         let _ = writeln!(s, "    let n = consumer.read_latest(&mut buf)?;");
@@ -2643,6 +2735,15 @@ fn node_python(name: &str, entry: &NodeEntry, model: &WorkspaceModel) -> String 
         );
         let _ = writeln!(s, "    publisher.publish({module}.encode(value))");
         s.push('\n');
+        // Typed attached endpoint over an attached shared-memory publisher.
+        // REQ: REQ-CORE-107, REQ-BIND-012.
+        let _ = writeln!(
+            s,
+            "def publish_attached_{module}(publisher, value: {module}.{}) -> None:",
+            ident_pascal(topic)
+        );
+        let _ = writeln!(s, "    publisher.publish({module}.encode(value))");
+        s.push('\n');
     }
     for topic in &entry.consumes {
         if !model.topics.contains_key(topic) {
@@ -2650,6 +2751,14 @@ fn node_python(name: &str, entry: &NodeEntry, model: &WorkspaceModel) -> String 
         }
         let module = file_ident(topic);
         let _ = writeln!(s, "def read_{module}(consumer):");
+        let _ = writeln!(s, "    raw = consumer.latest()");
+        let _ = writeln!(s, "    if raw is None:");
+        let _ = writeln!(s, "        return None");
+        let _ = writeln!(s, "    return {module}.decode(raw.bytes())");
+        s.push('\n');
+        // Typed attached read over an attached shared-memory consumer.
+        // REQ: REQ-CORE-107, REQ-BIND-012.
+        let _ = writeln!(s, "def read_attached_{module}(consumer):");
         let _ = writeln!(s, "    raw = consumer.latest()");
         let _ = writeln!(s, "    if raw is None:");
         let _ = writeln!(s, "        return None");

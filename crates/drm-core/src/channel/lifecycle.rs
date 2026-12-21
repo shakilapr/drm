@@ -18,6 +18,7 @@ use crate::channel::ccb::{
     self, AttachedView, ChannelControlBlock, DESC_FLAG_TIMING, Expectation, SEGMENT_INIT,
     SEGMENT_READY, SegmentPrefix, validate_on_attach,
 };
+use crate::channel::record::MappedConsumerRec;
 use crate::ring::RingCell;
 use crate::shm::{LockBackend, LockHandle, Mapping, ShmBackend, ShmError};
 use drm_types::Status;
@@ -480,14 +481,29 @@ pub fn publisher_open<S: ShmBackend, L: LockBackend>(
 }
 
 /// Held consumer attachment: validated view plus the mapping. Never holds
-/// publisher authority; the registration record claim lands with the
-/// consumer subsystem (Phase 17).
-/// REQ: REQ-CORE-071.
+/// publisher authority; an optional claim owns one mapped consumer record
+/// (hazard + required-ack floor) and its OS registration lock.
+/// REQ: REQ-CORE-071, REQ-CORE-006.
 #[derive(Debug)]
 pub struct Consumer {
     /// Validated attachment view.
     pub view: AttachedView,
     map: Mapping,
+    claim: Option<ConsumerClaim>,
+}
+
+/// One consumer record claim held by an attached [`Consumer`].
+/// REQ: REQ-CORE-006, REQ-CORE-103.
+#[derive(Debug)]
+pub struct ConsumerClaim {
+    /// Mapped record index (`< descriptor.consumer_count`).
+    pub record_index: u32,
+    /// Generation assigned to this claim.
+    pub generation: u32,
+    /// First sequence this consumer still needs (persisted floor at claim).
+    pub next_needed: u64,
+    /// OS registration lock; dropping releases authority.
+    lock: Option<LockHandle>,
 }
 
 impl Consumer {
@@ -495,6 +511,67 @@ impl Consumer {
     #[must_use]
     pub fn mapping(&self) -> &Mapping {
         &self.map
+    }
+
+    /// Mapped consumer record by index (validated against the descriptor once).
+    /// REQ: REQ-CORE-103.
+    #[must_use]
+    pub fn record(&self, index: u32) -> Option<&MappedConsumerRec> {
+        if index >= self.view.descriptor.consumer_count {
+            return None;
+        }
+        let record_bytes = u64::try_from(core::mem::size_of::<MappedConsumerRec>()).ok()?;
+        let off = self
+            .view
+            .consumer_offset
+            .checked_add(u64::from(index) * record_bytes)?;
+        let off = usize::try_from(off).ok()?;
+        let end = off.checked_add(std::mem::size_of::<MappedConsumerRec>())?;
+        if end > self.map.len() {
+            return None;
+        }
+        // SAFETY: the mapping covers the consumer-record region (validated at
+        // attach) and records are naturally aligned by segment_layout.
+        #[allow(clippy::cast_ptr_alignment)]
+        Some(unsafe { &*self.map.ptr().as_ptr().add(off).cast::<MappedConsumerRec>() })
+    }
+
+    /// Held claim, if this attachment registered a consumer record.
+    /// REQ: REQ-CORE-103.
+    #[must_use]
+    pub fn claim(&self) -> Option<&ConsumerClaim> {
+        self.claim.as_ref()
+    }
+
+    /// Cleanly closes the held claim (`Active → Closing → Vacant`); `Busy` when
+    /// a borrow is still outstanding (the claim and lock stay held).
+    /// REQ: REQ-CORE-005.
+    ///
+    /// # Errors
+    /// [`Status::Busy`] with an outstanding borrow; [`Status::InvalidData`]
+    /// when the record is not closable.
+    pub fn close_claim(&mut self) -> Result<(), Status> {
+        let Some((record_index, generation)) =
+            self.claim.as_ref().map(|c| (c.record_index, c.generation))
+        else {
+            return Ok(());
+        };
+        let rec = self.record(record_index).ok_or(Status::InvalidData)?;
+        crate::channel::record::close(rec, generation)?;
+        if let Some(claim) = self.claim.as_mut() {
+            claim.lock = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Consumer {
+    fn drop(&mut self) {
+        if let Some(claim) = &self.claim
+            && let Some(rec) = self.record(claim.record_index)
+        {
+            crate::channel::record::abandon(rec, claim.generation);
+        }
     }
 }
 
@@ -525,7 +602,13 @@ pub fn consumer_open<S: ShmBackend>(
             Ok(map) => {
                 let bytes = unsafe { as_bytes(&map) };
                 match validate_on_attach(bytes, expect) {
-                    Ok(view) => return Ok(Consumer { view, map }),
+                    Ok(view) => {
+                        return Ok(Consumer {
+                            view,
+                            map,
+                            claim: None,
+                        });
+                    }
                     Err(Status::NotReady) => {
                         last = Status::NotReady;
                     }
@@ -543,6 +626,53 @@ pub fn consumer_open<S: ShmBackend>(
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// Opens an existing segment for consumption and claims one mapped consumer
+/// record (`consumer-registration.md` `claim`): the record's OS lock proves
+/// exclusive ownership, the hazard word protects borrowed slots, and the
+/// persisted acknowledgement floor initialises from `first_valid_seq`.
+/// REQ: REQ-CORE-006, REQ-CORE-071, REQ-CORE-103.
+///
+/// # Errors
+/// As [`consumer_open`], plus [`Status::Permission`] for an undeclared record
+/// index, [`Status::Busy`] when a live owner holds the record lock, and
+/// [`Status::GenerationExhausted`].
+#[allow(clippy::too_many_arguments)]
+pub fn consumer_open_registered<S: ShmBackend, L: LockBackend>(
+    shm: &S,
+    locks: &L,
+    lock_path: &Path,
+    name: &crate::shm::SegmentName,
+    expect: &Expectation,
+    spec: &LayoutSpec,
+    wait: Option<Duration>,
+    record_index: u32,
+    me: crate::shm::ProcessIdentity,
+) -> Result<Consumer, Status> {
+    let mut consumer = consumer_open(shm, name, expect, spec, wait)?;
+    if record_index >= consumer.view.descriptor.consumer_count {
+        return Err(Status::Permission);
+    }
+    let rec = consumer.record(record_index).ok_or(Status::InvalidData)?;
+    let floor = {
+        let base = consumer.map.ptr().as_ptr();
+        let off = usize::try_from(consumer.view.ccb_offset).map_err(|_| Status::InvalidConfig)?;
+        let ccb_off = offset_of!(ChannelControlBlock, first_valid_seq);
+        // SAFETY: validated CCB offset and naturally aligned u64 field.
+        #[allow(clippy::cast_ptr_alignment)]
+        let ptr = unsafe { base.add(off + ccb_off).cast::<AtomicU64>() };
+        // SAFETY: mapping covers the CCB region (validated at attach).
+        unsafe { (*ptr).load(Ordering::Acquire) }
+    };
+    let claim = crate::channel::record::claim(locks, rec, lock_path, me, floor)?;
+    consumer.claim = Some(ConsumerClaim {
+        record_index,
+        generation: claim.generation,
+        next_needed: claim.next_needed,
+        lock: Some(claim.lock),
+    });
+    Ok(consumer)
 }
 
 #[cfg(test)]

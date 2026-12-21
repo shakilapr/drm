@@ -27,9 +27,10 @@ use std::ptr::NonNull;
 
 use super::{ReadOutcome, ReaderState};
 use crate::channel::ccb::{AttachedView, ChannelControlBlock};
-use crate::channel::overflow::allow_commit;
+use crate::channel::overflow::OverflowPolicy;
 use crate::channel::pool::{PoolLayout, slot_offset, write_checked};
-use crate::hazard::{bump_generation, select_slot};
+use crate::channel::record::{MappedConsumerRec, acquire_mapped};
+use crate::hazard::{AcquireErr, HAZARD_NONE, HazardWord, bump_generation, release_word};
 use crate::ring::{HistoryRing, LookupErr, RingCell, RingEntry};
 use crate::shm::Mapping;
 use drm_types::Status;
@@ -267,11 +268,17 @@ impl<'m> AttachedChannel<'m> {
 
     /// Publishes `src` (copy form), returning the sequence it took.
     ///
+    /// `reject` channels gate retirement on the declared required-sequential
+    /// records' persisted acknowledgement floors (`ack_seq > retiring sequence`)
+    /// and refuse when no required record is declared (`InvalidConfig`).
+    /// Borrowed slots are protected by scanning every mapped consumer record's
+    /// hazard word (word-based rule, I-CR7).
+    /// REQ: REQ-CORE-102, REQ-CORE-104, REQ-CORE-040.
+    ///
     /// # Errors
     /// Same precedence table as [`Channel::publish`](super::Channel::publish):
     /// `InvalidArg` → `Busy` → `SequenceExhausted` → `InvalidConfig` →
-    /// `PoolExhausted` → counter exhaustion.
-    /// REQ: REQ-CORE-102, REQ-CORE-104.
+    /// `QueueFull`/`PoolExhausted` → counter exhaustion.
     pub fn publish(&self, src: &[u8]) -> Result<u64, Status> {
         let ccb = self.ccb();
         if u64::try_from(src.len()).unwrap_or(u64::MAX) > self.view.descriptor.payload_capacity {
@@ -280,16 +287,15 @@ impl<'m> AttachedChannel<'m> {
         let _guard = BusyGuard::acquire(&ccb.publish_busy)?;
         let seq = ccb.write_seq.load(Ordering::Acquire);
         let next = seq.checked_add(1).ok_or(Status::SequenceExhausted)?;
-        // Attached segments carry no required-acknowledgement floors yet, so a
-        // `reject` channel refuses to publish rather than silently overwriting.
-        allow_commit(self.policy(), ccb, &[], self.depth())?;
+        self.check_required_commit(ccb)?;
         let ring = self.ring()?;
         let mut scratch: Vec<u32> =
             Vec::with_capacity(usize::try_from(self.view.descriptor.pool_size).unwrap_or(0));
-        let Some(slot) = select_slot(
+        let records = self.mapped_records();
+        let Some(slot) = select_slot_mapped(
             &ring,
             ccb,
-            &[],
+            records,
             &mut scratch,
             self.view.descriptor.pool_size,
         ) else {
@@ -437,6 +443,240 @@ impl<'m> AttachedChannel<'m> {
         Ok(ReadOutcome::WouldRetry)
     }
 
+    /// Mapped consumer-record slice (empty when the descriptor declares none or
+    /// the mapping is too small).
+    /// REQ: REQ-CORE-103.
+    #[must_use]
+    pub fn mapped_records(&self) -> &[MappedConsumerRec] {
+        let count = usize::try_from(self.view.descriptor.consumer_count).unwrap_or(0);
+        let Some(bytes) = count.checked_mul(core::mem::size_of::<MappedConsumerRec>()) else {
+            return &[];
+        };
+        let start = usize::try_from(self.view.consumer_offset).unwrap_or(usize::MAX);
+        let Some(end) = start.checked_add(bytes) else {
+            return &[];
+        };
+        if end > self.len {
+            return &[];
+        }
+        // SAFETY: region checked inside the mapping; records are naturally
+        // aligned by segment_layout.
+        #[allow(clippy::cast_ptr_alignment)]
+        unsafe {
+            core::slice::from_raw_parts(
+                self.base.as_ptr().add(start).cast::<MappedConsumerRec>(),
+                count,
+            )
+        }
+    }
+
+    /// Acknowledges a completed sequence for a required-sequential record.
+    /// No-op when `record_index` is outside `0..required_count`.
+    /// REQ: REQ-CORE-001, REQ-CORE-103.
+    ///
+    /// # Errors
+    /// [`Status::SequenceExhausted`] at `u64::MAX`.
+    pub fn ack_record(&self, record_index: u32, seq: u64) -> Result<(), Status> {
+        if record_index >= self.view.descriptor.required_count {
+            return Ok(());
+        }
+        let Some(rec) = self.mapped_records().get(record_index as usize) else {
+            return Err(Status::InvalidConfig);
+        };
+        rec.ack_completed(seq)
+    }
+
+    /// `reject` retirement gate over mapped required records.
+    /// REQ: REQ-CORE-040.
+    fn check_required_commit(&self, ccb: &ChannelControlBlock) -> Result<(), Status> {
+        if self.policy() != OverflowPolicy::Reject {
+            return Ok(());
+        }
+        let required = self.view.descriptor.required_count;
+        if required == 0 || required > self.view.descriptor.consumer_count {
+            return Err(Status::InvalidConfig);
+        }
+        let ws = ccb.write_seq.load(Ordering::Acquire);
+        let fv = ccb.first_valid_seq.load(Ordering::Acquire);
+        if ws.saturating_sub(fv) >= self.depth() {
+            let retire = ws - self.depth();
+            let records = self.mapped_records();
+            for rec in records.iter().take(required as usize) {
+                if !rec.may_retire(retire) {
+                    return Err(Status::QueueFull);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy-form `read_next` that acknowledges the completed sequence for a
+    /// required-sequential record (`record_index` `< required_count`).
+    /// REQ: REQ-CORE-001, REQ-CORE-103.
+    ///
+    /// # Errors
+    /// As [`AttachedChannel::read_next`].
+    pub fn read_next_acked(
+        &self,
+        state: &mut ReaderState,
+        record_index: Option<u32>,
+        buf: &mut [u8],
+    ) -> Result<ReadOutcome, Status> {
+        let outcome = self.read_next(state, buf)?;
+        if outcome == ReadOutcome::Sample
+            && let Some(idx) = record_index
+            && let Some(seq) = state.last_read
+        {
+            self.ack_record(idx, seq)?;
+        }
+        Ok(outcome)
+    }
+
+    /// Copy-form `read_latest` with required-sequential acknowledgement.
+    /// REQ: REQ-CORE-001, REQ-CORE-103.
+    ///
+    /// # Errors
+    /// As [`AttachedChannel::read_latest`].
+    pub fn read_latest_acked(
+        &self,
+        state: &mut ReaderState,
+        record_index: Option<u32>,
+        buf: &mut [u8],
+    ) -> Result<ReadOutcome, Status> {
+        let outcome = self.read_latest(state, buf)?;
+        if outcome == ReadOutcome::Sample
+            && let Some(idx) = record_index
+            && let Some(seq) = state.last_read
+        {
+            self.ack_record(idx, seq)?;
+        }
+        Ok(outcome)
+    }
+
+    /// Zero-copy borrow of the newest committed sample, protected by the mapped
+    /// record's hazard word (I-HZ1..I-HZ8). Release by dropping the borrow or
+    /// calling [`AttachedBorrow::release`].
+    /// REQ: REQ-CORE-103.
+    ///
+    /// # Errors
+    /// [`Status::Busy`] when the record already has an outstanding borrow;
+    /// [`Status::Retry`] when the bounded budget is exhausted.
+    pub fn borrow_latest<'a>(
+        &'a self,
+        record: &MappedConsumerRec,
+        state: &mut ReaderState,
+    ) -> Result<Option<AttachedBorrow<'a>>, Status> {
+        let ccb = self.ccb();
+        observe_epoch(state, ccb);
+        let ws = ccb.write_seq.load(Ordering::Acquire);
+        let fv = ccb.first_valid_seq.load(Ordering::Acquire);
+        if ws <= fv {
+            return Ok(None);
+        }
+        let wanted = ws - 1;
+        let ring = self.ring()?;
+        let mut attempts = 0;
+        while attempts < RETRY_BUDGET {
+            attempts += 1;
+            let epoch0 = ccb.publisher_epoch.load(Ordering::Acquire);
+            match acquire_mapped(&ring, ccb, wanted, record) {
+                Ok(borrow) => {
+                    if ccb.publisher_epoch.load(Ordering::Acquire) != epoch0 {
+                        drop(borrow);
+                        state.last_read = None;
+                        continue;
+                    }
+                    let payload = self.payload(&borrow.entry)?;
+                    let (installed, hazard) = borrow.into_raw();
+                    state.last_read = Some(wanted);
+                    return Ok(Some(AttachedBorrow {
+                        sequence: wanted,
+                        data: payload,
+                        hazard,
+                        installed,
+                        ack: None,
+                    }));
+                }
+                Err(AcquireErr::Lookup(LookupErr::Future)) => return Ok(None),
+                Err(AcquireErr::Lookup(LookupErr::AgedOut) | AcquireErr::Retry) => {}
+                Err(AcquireErr::Status(e)) => return Err(e),
+            }
+        }
+        Err(Status::Retry)
+    }
+
+    /// Zero-copy sequential borrow with cursor state, gap reporting, and
+    /// required-sequential acknowledgement on release.
+    /// REQ: REQ-CORE-103, REQ-CORE-001.
+    ///
+    /// # Errors
+    /// As [`AttachedChannel::borrow_latest`].
+    pub fn borrow_next<'a>(
+        &'a self,
+        record: &MappedConsumerRec,
+        record_index: u32,
+        state: &mut ReaderState,
+    ) -> Result<BorrowOutcome<'a>, Status> {
+        let ccb = self.ccb();
+        observe_epoch(state, ccb);
+        let ws = ccb.write_seq.load(Ordering::Acquire);
+        let fv = ccb.first_valid_seq.load(Ordering::Acquire);
+        let wanted = match state.last_read {
+            None => fv.max(ws.saturating_sub(self.depth())),
+            Some(last) => last.checked_add(1).ok_or(Status::InvalidData)?,
+        };
+        if wanted < fv {
+            let missed = fv - wanted;
+            state.last_read = Some(fv - 1);
+            ccb.overrun_count.fetch_add(missed, Ordering::Relaxed);
+            return Ok(BorrowOutcome::Gap { missed });
+        }
+        if wanted >= ws {
+            return Ok(BorrowOutcome::Empty);
+        }
+        let ring = self.ring()?;
+        let mut attempts = 0;
+        while attempts < RETRY_BUDGET {
+            attempts += 1;
+            let epoch0 = ccb.publisher_epoch.load(Ordering::Acquire);
+            match acquire_mapped(&ring, ccb, wanted, record) {
+                Ok(borrow) => {
+                    if ccb.publisher_epoch.load(Ordering::Acquire) != epoch0 {
+                        drop(borrow);
+                        state.last_read = None;
+                        continue;
+                    }
+                    let payload = self.payload(&borrow.entry)?;
+                    let (installed, hazard) = borrow.into_raw();
+                    let ack = if record_index < self.view.descriptor.required_count {
+                        Some((core::ptr::from_ref(&record.ack_seq), wanted))
+                    } else {
+                        None
+                    };
+                    state.last_read = Some(wanted);
+                    return Ok(BorrowOutcome::Sample(AttachedBorrow {
+                        sequence: wanted,
+                        data: payload,
+                        hazard,
+                        installed,
+                        ack,
+                    }));
+                }
+                Err(AcquireErr::Lookup(LookupErr::Future)) => return Ok(BorrowOutcome::Empty),
+                Err(AcquireErr::Lookup(LookupErr::AgedOut)) => {
+                    let ws = ccb.write_seq.load(Ordering::Acquire);
+                    let fv = ccb.first_valid_seq.load(Ordering::Acquire);
+                    let missed = ws.saturating_sub(fv);
+                    state.last_read = Some(ws.saturating_sub(1));
+                    return Ok(BorrowOutcome::Gap { missed });
+                }
+                Err(AcquireErr::Retry) => {}
+                Err(AcquireErr::Status(e)) => return Err(e),
+            }
+        }
+        Ok(BorrowOutcome::WouldRetry)
+    }
+
     /// Overflow policy from the attached descriptor.
     fn policy(&self) -> super::OverflowPolicy {
         match self.view.descriptor.overflow_policy {
@@ -444,6 +684,104 @@ impl<'m> AttachedChannel<'m> {
             _ => super::OverflowPolicy::Overwrite,
         }
     }
+}
+
+/// Outcome of an attached zero-copy sequential borrow.
+/// REQ: REQ-CORE-103.
+pub enum BorrowOutcome<'a> {
+    /// A hazard-protected borrowed sample (valid until release/drop).
+    Sample(AttachedBorrow<'a>),
+    /// Nothing new / caught up.
+    Empty,
+    /// Lapped: exact count of missed sequences.
+    Gap {
+        /// Missed sequence count.
+        missed: u64,
+    },
+    /// Bounded retry budget exhausted.
+    WouldRetry,
+}
+
+/// A transient, hazard-protected borrowed view over an attached payload.
+/// Drop (or [`AttachedBorrow::release`]) clears the exact installed hazard word
+/// and acknowledges the required-sequential floor when applicable.
+/// REQ: REQ-CORE-103.
+pub struct AttachedBorrow<'a> {
+    /// Sequence number of the borrowed sample.
+    pub sequence: u64,
+    /// Borrowed payload bytes (`sample_max` bytes; valid until release).
+    pub data: &'a [u8],
+    hazard: *const HazardWord,
+    installed: u64,
+    ack: Option<(*const core::sync::atomic::AtomicU64, u64)>,
+}
+
+impl AttachedBorrow<'_> {
+    /// Explicit release; idempotent.
+    /// REQ: REQ-CORE-103.
+    pub fn release(&mut self) {
+        if self.installed != 0 {
+            // SAFETY: hazard pointer has segment lifetime.
+            let word = unsafe { &*self.hazard };
+            release_word(word, self.installed);
+            self.installed = 0;
+        }
+        if let Some((ptr, seq)) = self.ack.take() {
+            // SAFETY: ack pointer has segment lifetime; monotonic fetch_max.
+            unsafe {
+                let cell = &*ptr;
+                let next = seq.saturating_add(1);
+                cell.fetch_max(next, Ordering::Release);
+            }
+        }
+    }
+
+    /// Consumes the borrow without releasing (C ABI token-held borrow);
+    /// returns `(installed_word, hazard_ptr)`. The caller must later call
+    /// `release_word`.
+    /// REQ: REQ-CORE-107.
+    #[must_use]
+    pub fn into_raw(self) -> (u64, *const HazardWord) {
+        let parts = (self.installed, self.hazard);
+        core::mem::forget(self);
+        parts
+    }
+}
+
+impl Drop for AttachedBorrow<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Slot selection over mapped consumer records: history-referenced slots plus
+/// every hazard word naming its record's current generation (I-CR7 word rule).
+/// REQ: REQ-CORE-055, REQ-CORE-103.
+fn select_slot_mapped(
+    ring: &HistoryRing,
+    ccb: &ChannelControlBlock,
+    recs: &[MappedConsumerRec],
+    scratch: &mut Vec<u32>,
+    pool_size: u64,
+) -> Option<u32> {
+    scratch.clear();
+    let ws = ccb.write_seq.load(Ordering::Acquire);
+    let fv = ccb.first_valid_seq.load(Ordering::Acquire);
+    let oldest = ws.saturating_sub(ring.depth()).max(fv);
+    for s in oldest..ws {
+        if let Ok(entry) = ring.lookup_sc(ccb, s) {
+            scratch.push(entry.slot);
+        }
+    }
+    for rec in recs {
+        let cur = rec.generation.load(Ordering::Relaxed);
+        let (wgen, slot) = rec.hazard.load(Ordering::SeqCst);
+        if slot != HAZARD_NONE && wgen == cur {
+            scratch.push(slot);
+        }
+    }
+    let pool = u32::try_from(pool_size).ok()?;
+    (0..pool).find(|s| !scratch.contains(s))
 }
 
 /// Aligned slot stride for a payload capacity (mirrors `SegmentLayout`).
