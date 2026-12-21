@@ -798,7 +798,9 @@ struct ActionBridge {
                feedback_ts != nullptr && goal_members != nullptr && result_members != nullptr;
     }
 
-    drm_status phase(uint32_t index, uint8_t *state, size_t *state_len, size_t cap) {
+    drm_status phase(uint32_t index, uint8_t *state, size_t *state_len, size_t cap,
+                     uint8_t cancel_requested) {
+        (void)cancel_requested;
         if (index == 0) {
             void *goal_msg = ::operator new(goal_members->size_of_);
             goal_members->init_function(goal_msg, rosidl_runtime_cpp::MessageInitialization::ALL);
@@ -867,92 +869,79 @@ struct ActionBridge {
             auto handle = it->second.handle;
             const GoalUUID goal_id = it->second.goal_id;
             auto &result_future = it->second.result;
-            const auto deadline = std::chrono::steady_clock::now() +
-                                  std::chrono::milliseconds(timeout_ms);
-            for (;;) {
+            auto emit_feedback = [&]() -> bool {
                 auto fit = feedback_by_goal.find(goal_id);
-                if (fit != feedback_by_goal.end() && !fit->second.empty()) {
-                    auto fb = std::move(fit->second.front());
-                    fit->second.pop_front();
-                    if (fit->second.empty())
-                        feedback_by_goal.erase(fit);
-                    if (fb.size() > cap) {
-                        *state_len = fb.size();
-                        return DRM_ERR_INVALID_ARG;
-                    }
-                    if (!fb.empty())
-                        std::memcpy(state, fb.data(), fb.size());
+                if (fit == feedback_by_goal.end() || fit->second.empty())
+                    return false;
+                auto fb = std::move(fit->second.front());
+                fit->second.pop_front();
+                if (fit->second.empty())
+                    feedback_by_goal.erase(fit);
+                if (fb.size() > cap) {
                     *state_len = fb.size();
+                    return true;
+                }
+                if (!fb.empty())
+                    std::memcpy(state, fb.data(), fb.size());
+                *state_len = fb.size();
+                return true;
+            };
+            if (emit_feedback())
+                return DRM_ERR_RETRY;
+            if (result_future.wait_for(std::chrono::seconds(0)) ==
+                std::future_status::ready) {
+                rclcpp::spin_some(node);
+                if (emit_feedback())
                     return DRM_ERR_RETRY;
-                }
-                if (result_future.wait_for(std::chrono::seconds(0)) ==
-                    std::future_status::ready) {
-                    rclcpp::spin_some(node);
-                    auto drained = feedback_by_goal.find(goal_id);
-                    if (drained != feedback_by_goal.end() && !drained->second.empty()) {
-                        continue;
-                    }
-                    break;
-                }
-                if (std::chrono::steady_clock::now() >= deadline) {
-                    pending.erase(it);
-                    has_active = false;
-                    active_id = 0;
-                    client->stop_callbacks(handle);
-                    return DRM_ERR_RETRY;
-                }
-                const auto sr = rclcpp::spin_until_future_complete(
-                    node, result_future, std::chrono::milliseconds(10));
-                if (sr == rclcpp::FutureReturnCode::SUCCESS) {
-                    rclcpp::spin_some(node);
-                    auto drained = feedback_by_goal.find(goal_id);
-                    if (drained != feedback_by_goal.end() && !drained->second.empty()) {
-                        continue;
-                    }
-                    break;
-                }
-                if (sr == rclcpp::FutureReturnCode::INTERRUPTED) {
-                    pending.erase(it);
-                    has_active = false;
-                    active_id = 0;
+                const auto wrapped = result_future.get();
+                pending.erase(it);
+                feedback_by_goal.erase(goal_id);
+                has_active = false;
+                active_id = 0;
+                rcutils_allocator_t alloc = rcutils_get_default_allocator();
+                rmw_serialized_message_t out = rmw_get_zero_initialized_serialized_message();
+                if (rmw_serialized_message_init(&out, 0, &alloc) != RMW_RET_OK) {
                     client->stop_callbacks(handle);
                     return DRM_ERR_INVALID_DATA;
                 }
-            }
-            const auto wrapped = result_future.get();
-            pending.erase(it);
-            feedback_by_goal.erase(goal_id);
-            has_active = false;
-            active_id = 0;
-            rcutils_allocator_t alloc = rcutils_get_default_allocator();
-            rmw_serialized_message_t out = rmw_get_zero_initialized_serialized_message();
-            if (rmw_serialized_message_init(&out, 0, &alloc) != RMW_RET_OK) {
-                client->stop_callbacks(handle);
-                return DRM_ERR_INVALID_DATA;
-            }
-            const rmw_ret_t sr = rmw_serialize(wrapped.result, result_ts, &out);
-            if (sr != RMW_RET_OK) {
-                std::cerr << "bridge: action result rmw_serialize -> " << sr << "\n";
+                const rmw_ret_t sr = rmw_serialize(wrapped.result, result_ts, &out);
+                if (sr != RMW_RET_OK) {
+                    std::cerr << "bridge: action result rmw_serialize -> " << sr << "\n";
+                    rmw_serialized_message_fini(&out);
+                    client->stop_callbacks(handle);
+                    return DRM_ERR_INVALID_DATA;
+                }
+                drm_status status = DRM_OK;
+                if (out.buffer_length > cap) {
+                    *state_len = out.buffer_length;
+                    status = DRM_ERR_INVALID_ARG;
+                } else {
+                    if (out.buffer_length > 0) {
+                        std::memcpy(state, out.buffer, out.buffer_length);
+                    }
+                    *state_len = out.buffer_length;
+                }
                 rmw_serialized_message_fini(&out);
                 client->stop_callbacks(handle);
-                return DRM_ERR_INVALID_DATA;
-            }
-            drm_status status = DRM_OK;
-            if (out.buffer_length > cap) {
-                *state_len = out.buffer_length;
-                status = DRM_ERR_INVALID_ARG;
-            } else {
-                if (out.buffer_length > 0) {
-                    std::memcpy(state, out.buffer, out.buffer_length);
+                if (wrapped.code == rclcpp_action::GenericClientGoalHandle::ResultCode::ABORTED) {
+                    return DRM_ERR_INVALID_DATA;
                 }
-                *state_len = out.buffer_length;
+                return status;
             }
-            rmw_serialized_message_fini(&out);
-            client->stop_callbacks(handle);
-            if (wrapped.code == rclcpp_action::GenericClientGoalHandle::ResultCode::ABORTED) {
+            const auto sr = rclcpp::spin_until_future_complete(
+                node, result_future, std::chrono::milliseconds(10));
+            if (sr == rclcpp::FutureReturnCode::INTERRUPTED) {
+                pending.erase(it);
+                feedback_by_goal.erase(goal_id);
+                has_active = false;
+                active_id = 0;
+                client->stop_callbacks(handle);
                 return DRM_ERR_INVALID_DATA;
             }
-            return status;
+            if (emit_feedback())
+                return DRM_ERR_RETRY;
+            *state_len = 0;
+            return DRM_ERR_RETRY;
         }
         return DRM_ERR_INVALID_ARG;
     }
@@ -1241,10 +1230,9 @@ bool parse_ros_action_mapping(const std::string &spec, RosActionChannel *out) {
 extern "C" drm_status action_phase_handler(void *user, uint32_t phase_index, uint8_t *state,
                                            size_t *state_len, size_t state_cap,
                                            uint8_t cancel_requested) {
-    (void)cancel_requested;
     auto *bridge = static_cast<ActionBridge *>(user);
     try {
-        return bridge->phase(phase_index, state, state_len, state_cap);
+        return bridge->phase(phase_index, state, state_len, state_cap, cancel_requested);
     } catch (const std::exception &e) {
         std::cerr << "bridge: action phase failed: " << e.what() << "\n";
         return DRM_ERR_INVALID_DATA;
