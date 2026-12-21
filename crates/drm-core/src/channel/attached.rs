@@ -9,13 +9,18 @@
 //! the same `select_slot`/`allow_commit`/`preflight_commit`/`commit` helpers and
 //! the same ring protocol, not a second implementation (I-AT6).
 //!
-//! Scope of this slice (recorded in the algorithm doc):
-//! - **Copy form only.** No zero-copy borrow is handed out across the
-//!   attachment; readers copy into caller memory. External I/O must copy anyway
-//!   (AGENTS.md #5), and a language bridge is exactly that caller.
-//! - **No consumer hazard registration.** A copying reader is guarded by the
-//!   ring's `SeqCst` version stamps: the bank is re-read after the copy and a
-//!   torn read is retried (`I-AT3` covers the borrow form, tracked separately).
+//! Data operations:
+//! - **Copy form** (`read_latest` / `read_next`) reads into caller memory;
+//!   copying readers are guarded by the ring's `SeqCst` version stamps and
+//!   retried on a torn read.
+//! - **Zero-copy borrow form** (`borrow_latest` / `borrow_next`) installs the
+//!   mapped consumer record's hazard word, protects the slot from reclamation,
+//!   and releases the exact word on drop; `AttachedBorrow` carries the required
+//!   acknowledgement when the record is a required-sequential consumer.
+//! - **Consumer records** are claimed via
+//!   [`consumer_open_registered`](super::lifecycle::consumer_open_registered)
+//!   (`MappedConsumerRec`: OS registration lock, hazard word, persisted ack
+//!   floor); `reject` retirement is gated by those ack floors.
 //! - **Single writer** is enforced by the publisher authority the segment's
 //!   lock already carries ([`publisher_open`](super::lifecycle::publisher_open));
 //!   this type never acquires authority by itself (I-AT2).

@@ -23,7 +23,7 @@ Status legend: `done` · `in progress` · `pending`.
 | 3 | First ROS 2 bridge MVP (generic serialized publish/subscribe) | `done` |
 | 4 | Native bounded composite types (records, arrays of records, arrays of strings) | `done` |
 | 5 | Typed ROS ↔ DRM conversion (build-time translator) | `done` |
-| 6 | DRM Spatial ↔ tf2 interoperability | `pending` |
+| 6 | DRM Spatial ↔ tf2 interoperability | `done` |
 | 7 | Higher-level ROS compatibility (RViz, Nav2, MoveIt 2, ros2_control, SLAM, rosbag2/Foxglove) | `pending` |
 | 8 | Hardening and performance | `pending` |
 
@@ -183,15 +183,29 @@ Acceptance, each verified (`crates/drm-workspace/tests/ros2_translate.rs`,
 | Failures return explicit errors | truncation, trailing bytes, over-bound sequence count, over-long string → `CdrError`; recursive/multi-dimensional/unknown/zero-bound → `Ros2Error` |
 | Bounded syntax and constants handled | `parses_ros2_bounded_syntax_and_constants` |
 | Policy bounds applied per message | `laser_scan_and_image_translate` |
-| Any current ROS 2 package translates | 123 messages across 10 installed packages (`std_msgs`, `geometry_msgs`, `sensor_msgs`, `nav_msgs`, `diagnostic_msgs`, `visualization_msgs`, `trajectory_msgs`, `shape_msgs`, `stereo_msgs`, `builtin_interfaces`) translated and `drm build` generated 492 artifacts |
+| Any current ROS 2 package translates | 123 messages across 10 installed packages (`std_msgs`, `geometry_msgs`, `sensor_msgs`, `nav_msgs`, `diagnostic_msgs`, `visualization_msgs`, `trajectory_msgs`, `shape_msgs`, `stereo_msgs`, `builtin_interfaces`) translated and `drm build` generated 492 artifacts; `wstring` (UTF-16 CDR), legacy `time`/`duration` aliases, and malformed string bounds are covered by `wide_string_and_time_alias_translate` |
 
-## Phase 6 — Spatial ↔ tf2 — `pending`
+## Phase 6 — Spatial ↔ tf2 — `done`
 
 Adapter around the existing DRM Spatial design, not a second transform engine:
 DRM → `/tf` and `/tf_static`; permitted ROS frame updates → DRM Spatial;
 timestamp meaning and explicit clock mappings preserved; unauthorized writes and
 conflicting frame ownership rejected. Depends on the corresponding DRM Spatial
 runtime capability; must not block Phase 3's transform-message transport.
+
+Implemented in `drm-spatial::tf2` (`TfAdapter`, `decode_tf_message`,
+`encode_tf_message`) and exposed through the append-only C ABI group
+`drm_spatial_*` (`crates/drm-ffi/src/spatial.rs`, `drm.h`). Frame ownership is
+declared per child; dynamic edges optionally hold `EdgeAuthority`; all-or-nothing
+validation rejects unauthorized/conflicting updates before publishing.
+
+| Criterion | Evidence |
+|---|---|
+| ROS `TFMessage` → DRM Spatial edges | `tf_message_updates_spatial_and_exports` (composed chain, stamps on configured clock identities) |
+| DRM Spatial → `/tf` / `/tf_static` CDR | same test: export → `encode_tf_message` → decode; `spatial_abi_tf_round_trip` |
+| Unauthorized / conflicting ownership rejected | `tf_adapter_rejects_unauthorized_and_conflicts`, `tf_adapter_writer_authority_and_validation` |
+| Reachable from non-Rust processes | `drm_spatial_*` exports in `drm.h`; `spatial_abi_tf_round_trip` |
+| Algorithm doc | [tf2-adapter.md](../algorithms/spatial/tf2-adapter.md) |
 
 ## Phase 7 — Higher-level ROS compatibility — `pending`
 
@@ -207,7 +221,7 @@ runtime capability; must not block Phase 3's transform-message transport.
 Services and actions need dedicated compatibility logic; topic conversion is not
 framework compatibility.
 
-## Phase 8 — Hardening and performance — `pending`
+## Phase 8 — Hardening and performance — `in progress`
 
 Deterministic memory budgets, allocation behaviour, cross-language layout
 agreement, startup mismatches, crash recovery, consumer stalls, history gaps,
@@ -217,3 +231,12 @@ Measure copying, encoding and transport overhead separately — the ROS boundary
 **not** zero-copy merely because DRM's local path is. Acceptance: no regressions
 in the DRM core suite, verified memory bounds, explicit failure handling,
 reproducible performance results.
+
+Evidence map and structural boundary-overhead accounting:
+[ros2-hardening.md](../metrics/ros2-hardening.md). Added hardening test:
+`attached_concurrent_borrows_and_record_reuse`
+(`crates/drm-core/tests/attached_hardening.rs`) — two mapped consumer records
+borrow concurrently while a publisher churns 2,000 samples; borrowed payloads
+stay intact, no torn slots, record reuse advances the generation. Remaining
+gap: wall-clock DDS/ROS executor measurement requires a host with ROS 2 Jazzy
+installed.
