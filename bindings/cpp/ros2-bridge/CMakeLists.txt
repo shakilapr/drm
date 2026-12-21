@@ -11,11 +11,13 @@ set(DRM_INCLUDE "${DRM_ROOT}/bindings/c/include")
 find_package(rclcpp REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(rmw REQUIRED)
+find_package(rclcpp_action REQUIRED)
 
 add_executable(drm_bridge_ros2 src/drm_bridge_ros2.cpp)
 target_include_directories(drm_bridge_ros2 PRIVATE "${DRM_INCLUDE}")
 target_link_libraries(drm_bridge_ros2 PRIVATE
   rclcpp::rclcpp
   rmw::rmw
+  rclcpp_action::rclcpp_action
   ${rclcpp_LIBRARIES}
   "${DRM_ROOT}/target/release/libdrm_ffi.so")

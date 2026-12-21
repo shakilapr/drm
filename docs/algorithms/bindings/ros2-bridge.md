@@ -37,7 +37,11 @@ as the DRM RPC server for those three declared topics and calls the ROS service
 through `rclcpp::GenericClient`, forwarding CDR request/response bytes.
 `srv:ros:<service>@<type>=drm:<req>,<cancel>,<event>[;client=N]` is the inverse:
 the bridge creates a ROS service server (`rcl_service_*`) and drives a DRM RPC
-client (`drm_rpc_client_*`) for each request.
+client (`drm_rpc_client_*`) for each request. Action mappings use
+`act:ros:<action>@<type>=drm:<req>,<cancel>,<event>[;client=N]`: the bridge runs
+a DRM RPC action server whose two phases send the ROS goal through
+`rclcpp_action::GenericClient` and return the serialized ROS result. Feedback is
+currently advisory-only (not forwarded).
 
 ## Invariants
 
@@ -100,7 +104,11 @@ fn main(deployment_json, lock_dir, mappings) -> ExitCode {
    request is serialized to CDR and sent through `drm_rpc_call` to a DRM RPC
    service server, and the terminal payload is deserialized into the ROS
    response and sent back with `rcl_send_response`.
-6. **Shutdown.** Every attachment is closed; the segment outlives the bridge if
+6. **DRM → ROS action.** `act:` mappings open a zero-copy DRM RPC action server
+   with two phases: phase 0 deserializes the goal CDR and sends it through
+   `rclcpp_action::GenericClient`, phase 1 waits for the ROS result, serializes
+   the `Result` message to CDR, and returns it as the terminal payload.
+7. **Shutdown.** Every attachment is closed; the segment outlives the bridge if
    the publisher still holds it.
 
 ## Edge Cases & Errors
@@ -133,3 +141,4 @@ fn main(deployment_json, lock_dir, mappings) -> ExitCode {
 | `bridge_honours_declared_qos` | I-BR6: `/tf_static` arrives only with `transient_local` |
 | `rpc_service_probe.sh` | DRM RPC client → bridge → real ROS 2 `SetBool` service → DRM client |
 | `rpc_ros_to_drm_probe.sh` | real ROS 2 `SetBool` client → bridge → DRM RPC server → response |
+| `rpc_action_probe.sh` | DRM RPC action client → bridge → real ROS 2 `Fibonacci` action server → result |

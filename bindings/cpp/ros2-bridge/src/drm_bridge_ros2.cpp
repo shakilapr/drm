@@ -18,6 +18,8 @@
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp/serialized_message.hpp>
 #include <rclcpp/typesupport_helpers.hpp>
+#include <rclcpp_action/create_generic_client.hpp>
+#include <rclcpp_action/generic_client.hpp>
 
 #include <rcl/service.h>
 #include <rmw/rmw.h>
@@ -690,6 +692,222 @@ struct RosServiceChannel {
     }
 };
 
+// ---------------------------------------------------------------------------
+// Action bridge: DRM RPC action server (drm_rpc_server_open_action) <->
+// ROS 2 action server (rclcpp_action::GenericClient). The DRM goal CDR becomes
+// the ROS Goal message; the ROS Result is serialized back as the terminal
+// payload. Feedback is not forwarded yet.
+// ---------------------------------------------------------------------------
+
+struct ActionChannel {
+    std::string drm_request;
+    std::string drm_cancel;
+    std::string drm_event;
+    std::string ros_action;
+    std::string ros_type;
+    uint32_t client_id = 0;
+
+    std::string segment[3];
+    uint8_t schema[3][16] = {};
+    uint8_t layout[3][16] = {};
+    drm_rpc_topic_config cfg[3] = {};
+    drm_rpc_server *server = nullptr;
+    std::unique_ptr<struct ActionBridge> bridge;
+};
+
+struct ActionBridge {
+    struct Pending {
+        rclcpp_action::GenericClientGoalHandle::SharedPtr handle;
+    };
+    rclcpp::Node::SharedPtr node;
+    rclcpp_action::GenericClient::SharedPtr client;
+    std::shared_ptr<rcpputils::SharedLibrary> cpp_lib;
+    std::shared_ptr<rcpputils::SharedLibrary> intro_lib;
+    const rosidl_message_type_support_t *goal_ts = nullptr;
+    const rosidl_message_type_support_t *result_ts = nullptr;
+    const rosidl_typesupport_introspection_cpp::MessageMembers *goal_members = nullptr;
+    const rosidl_typesupport_introspection_cpp::MessageMembers *result_members = nullptr;
+    std::map<uint64_t, Pending> pending;
+    uint64_t next_id = 1;
+    uint64_t timeout_ms = 3000;
+
+    static const rosidl_message_type_support_t *load_ts(
+        const std::string &lib_type, const std::string &symbol,
+        const std::string &identifier, const std::shared_ptr<rcpputils::SharedLibrary> &lib) {
+        (void)lib_type;
+        (void)identifier;
+        using GetFn = const rosidl_message_type_support_t *(*)();
+        auto *fn = reinterpret_cast<GetFn>(lib->get_symbol(symbol));
+        return fn();
+    }
+
+    bool init(const rclcpp::Node::SharedPtr &n, const std::string &action,
+              const std::string &type) {
+        node = n;
+        try {
+            const auto [pkg, middle, name] = rclcpp::extract_type_identifier(type);
+            const std::string mod = middle.empty() ? "action" : middle;
+            const std::string prefix = pkg + "__" + mod + "__" + name;
+            cpp_lib = rclcpp::get_typesupport_library(type, "rosidl_typesupport_cpp");
+            goal_ts = load_ts(
+                type, "rosidl_typesupport_cpp__get_message_type_support_handle__" + prefix + "_Goal",
+                "rosidl_typesupport_cpp", cpp_lib);
+            result_ts = load_ts(
+                type,
+                "rosidl_typesupport_cpp__get_message_type_support_handle__" + prefix + "_Result",
+                "rosidl_typesupport_cpp", cpp_lib);
+            intro_lib = rclcpp::get_typesupport_library(type, "rosidl_typesupport_introspection_cpp");
+            const auto *goal_intro = load_ts(
+                type,
+                "rosidl_typesupport_introspection_cpp__get_message_type_support_handle__" + prefix +
+                    "_Goal",
+                "rosidl_typesupport_introspection_cpp", intro_lib);
+            const auto *result_intro = load_ts(
+                type,
+                "rosidl_typesupport_introspection_cpp__get_message_type_support_handle__" + prefix +
+                    "_Result",
+                "rosidl_typesupport_introspection_cpp", intro_lib);
+            goal_members =
+                static_cast<const rosidl_typesupport_introspection_cpp::MessageMembers *>(
+                    goal_intro->data);
+            result_members =
+                static_cast<const rosidl_typesupport_introspection_cpp::MessageMembers *>(
+                    result_intro->data);
+            client = rclcpp_action::create_generic_client(node, action, type);
+        } catch (const std::exception &e) {
+            std::cerr << "bridge: action " << action << " @ " << type << ": " << e.what()
+                      << "\n";
+            return false;
+        }
+        return client != nullptr && goal_ts != nullptr && result_ts != nullptr &&
+               goal_members != nullptr && result_members != nullptr;
+    }
+
+    drm_status phase(uint32_t index, uint8_t *state, size_t *state_len, size_t cap) {
+        if (index == 0) {
+            void *goal_msg = ::operator new(goal_members->size_of_);
+            goal_members->init_function(goal_msg, rosidl_runtime_cpp::MessageInitialization::ALL);
+            rmw_serialized_message_t in = rmw_get_zero_initialized_serialized_message();
+            in.buffer = state;
+            in.buffer_length = *state_len;
+            in.buffer_capacity = *state_len;
+            const rmw_ret_t dr = rmw_deserialize(&in, goal_ts, goal_msg);
+            if (dr != RMW_RET_OK) {
+                std::cerr << "bridge: action goal rmw_deserialize -> " << dr << "\n";
+                goal_members->fini_function(goal_msg);
+                ::operator delete(goal_msg);
+                return DRM_ERR_INVALID_DATA;
+            }
+            auto future = client->async_send_goal(goal_msg, goal_members->size_of_);
+            goal_members->fini_function(goal_msg);
+            ::operator delete(goal_msg);
+            const auto rc = rclcpp::spin_until_future_complete(
+                node, future, std::chrono::milliseconds(timeout_ms));
+            if (rc != rclcpp::FutureReturnCode::SUCCESS) {
+                return rc == rclcpp::FutureReturnCode::TIMEOUT ? DRM_ERR_RETRY
+                                                               : DRM_ERR_INVALID_DATA;
+            }
+            auto handle = future.get();
+            if (!handle) {
+                return DRM_ERR_INVALID_DATA;
+            }
+            const uint64_t id = next_id++;
+            pending.emplace(id, Pending {handle});
+            if (cap < sizeof(id)) {
+                pending.erase(id);
+                return DRM_ERR_INVALID_ARG;
+            }
+            std::memcpy(state, &id, sizeof(id));
+            *state_len = sizeof(id);
+            return DRM_OK;
+        }
+        if (index == 1) {
+            if (*state_len != sizeof(uint64_t)) {
+                return DRM_ERR_INVALID_DATA;
+            }
+            uint64_t id = 0;
+            std::memcpy(&id, state, sizeof(id));
+            auto it = pending.find(id);
+            if (it == pending.end()) {
+                return DRM_ERR_INVALID_DATA;
+            }
+            auto handle = it->second.handle;
+            pending.erase(it);
+            auto result_future = client->async_get_result(handle, nullptr);
+            const auto rc = rclcpp::spin_until_future_complete(
+                node, result_future, std::chrono::milliseconds(timeout_ms));
+            if (rc != rclcpp::FutureReturnCode::SUCCESS) {
+                client->stop_callbacks(handle);
+                return rc == rclcpp::FutureReturnCode::TIMEOUT ? DRM_ERR_RETRY
+                                                               : DRM_ERR_INVALID_DATA;
+            }
+            const auto wrapped = result_future.get();
+            rcutils_allocator_t alloc = rcutils_get_default_allocator();
+            rmw_serialized_message_t out = rmw_get_zero_initialized_serialized_message();
+            if (rmw_serialized_message_init(&out, 0, &alloc) != RMW_RET_OK) {
+                client->stop_callbacks(handle);
+                return DRM_ERR_INVALID_DATA;
+            }
+            const rmw_ret_t sr = rmw_serialize(wrapped.result, result_ts, &out);
+            if (sr != RMW_RET_OK) {
+                std::cerr << "bridge: action result rmw_serialize -> " << sr << "\n";
+                rmw_serialized_message_fini(&out);
+                client->stop_callbacks(handle);
+                return DRM_ERR_INVALID_DATA;
+            }
+            drm_status status = DRM_OK;
+            if (out.buffer_length > cap) {
+                *state_len = out.buffer_length;
+                status = DRM_ERR_INVALID_ARG;
+            } else {
+                if (out.buffer_length > 0) {
+                    std::memcpy(state, out.buffer, out.buffer_length);
+                }
+                *state_len = out.buffer_length;
+            }
+            rmw_serialized_message_fini(&out);
+            client->stop_callbacks(handle);
+            if (wrapped.code == rclcpp_action::GenericClientGoalHandle::ResultCode::ABORTED) {
+                return DRM_ERR_INVALID_DATA;
+            }
+            return status;
+        }
+        return DRM_ERR_INVALID_ARG;
+    }
+};
+
+extern "C" drm_status action_phase_handler(void *user, uint32_t phase_index, uint8_t *state,
+                                           size_t *state_len, size_t state_cap,
+                                           uint8_t cancel_requested) {
+    (void)cancel_requested;
+    auto *bridge = static_cast<ActionBridge *>(user);
+    try {
+        return bridge->phase(phase_index, state, state_len, state_cap);
+    } catch (const std::exception &e) {
+        std::cerr << "bridge: action phase failed: " << e.what() << "\n";
+        return DRM_ERR_INVALID_DATA;
+    } catch (...) {
+        std::cerr << "bridge: action phase failed: unknown error\n";
+        return DRM_ERR_INVALID_DATA;
+    }
+}
+
+bool parse_action_mapping(const std::string &spec, ActionChannel *out) {
+    if (spec.rfind("act:", 0) != 0)
+        return false;
+    ServiceChannel tmp;
+    ServiceChannel *t = &tmp;
+    if (!parse_service_mapping("rpc:" + spec.substr(4), t))
+        return false;
+    out->drm_request = tmp.drm_request;
+    out->drm_cancel = tmp.drm_cancel;
+    out->drm_event = tmp.drm_event;
+    out->ros_action = tmp.ros_service;
+    out->ros_type = tmp.ros_type;
+    out->client_id = tmp.client_id;
+    return true;
+}
+
 // `srv:` mapping is the inverse of `rpc:`: the bridge serves a ROS service and
 // forwards each request to a DRM RPC service server through a DRM RPC client.
 bool parse_ros_service_mapping(const std::string &spec, RosServiceChannel *out) {
@@ -730,6 +948,7 @@ int main(int argc, char **argv) {
     std::vector<Channel> channels;
     std::vector<std::unique_ptr<ServiceChannel>> services;
     std::vector<std::unique_ptr<RosServiceChannel>> ros_services;
+    std::vector<std::unique_ptr<ActionChannel>> action_channels;
     double duration_s = 0.0;
     for (int i = 3; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -739,6 +958,43 @@ int main(int argc, char **argv) {
                 return 2;
             }
             duration_s = std::atof(argv[++i]);
+            continue;
+        }
+        if (arg.rfind("act:", 0) == 0) {
+            auto sc = std::make_unique<ActionChannel>();
+            if (!parse_action_mapping(arg, sc.get())) {
+                std::cerr << "bridge: malformed action mapping `" << arg << "`\n";
+                return 2;
+            }
+            std::string *topics[3] = {&sc->drm_request, &sc->drm_cancel, &sc->drm_event};
+            for (int j = 0; j < 3; ++j) {
+                const auto entry = config.topics.find(*topics[j]);
+                if (entry == config.topics.end()) {
+                    std::cerr << "bridge: action mapping names `" << *topics[j]
+                              << "`, which the deployment does not declare\n";
+                    return 3;
+                }
+                const auto &conn = entry->second;
+                if (!unhex(conn.schema_hash, sc->schema[j]) ||
+                    !unhex(conn.layout_hash, sc->layout[j])) {
+                    std::cerr << "bridge: " << *topics[j] << ": malformed contract digest\n";
+                    return 3;
+                }
+                sc->segment[j] = segment_name(config.deployment_id, conn.slot);
+                sc->cfg[j].segment_name = sc->segment[j].c_str();
+                sc->cfg[j].topic_name = topics[j]->c_str();
+                sc->cfg[j].lock_dir = lock_dir.c_str();
+                sc->cfg[j].schema_hash = sc->schema[j];
+                sc->cfg[j].layout_hash = sc->layout[j];
+                sc->cfg[j].topic_handle = static_cast<uint32_t>(conn.slot);
+                sc->cfg[j].sample_max = conn.payload_capacity;
+                sc->cfg[j].depth = conn.history_depth;
+                sc->cfg[j].pool = conn.pool_size;
+                sc->cfg[j].overflow_policy = conn.overflow == "reject" ? 1 : 0;
+                sc->cfg[j].timeout_ms = 5000;
+                sc->cfg[j].slot_align = conn.slot_align;
+            }
+            action_channels.push_back(std::move(sc));
             continue;
         }
         if (arg.rfind("srv:", 0) == 0) {
@@ -830,7 +1086,7 @@ int main(int argc, char **argv) {
         channel.connection = entry->second;
         channels.push_back(std::move(channel));
     }
-    if (channels.empty() && services.empty() && ros_services.empty()) {
+    if (channels.empty() && services.empty() && ros_services.empty() && action_channels.empty()) {
         std::cerr << "bridge: no declared mappings\n";
         return 2;
     }
@@ -848,6 +1104,20 @@ int main(int argc, char **argv) {
     rclcpp::init(argc, argv);
     auto node = std::make_shared<rclcpp::Node>("drm_bridge_ros2");
 
+    for (auto &scp : action_channels) {
+        ActionChannel &sc = *scp;
+        sc.bridge = std::make_unique<ActionBridge>();
+        if (!sc.bridge->init(node, sc.ros_action, sc.ros_type))
+            return 4;
+        const drm_status st = drm_rpc_server_open_action(
+            &sc.cfg[0], &sc.cfg[1], &sc.cfg[2], sc.client_id, 4, 2, action_phase_handler,
+            sc.bridge.get(), &sc.server);
+        if (st != DRM_OK) {
+            std::cerr << "bridge: action " << sc.ros_action << ": drm_rpc_server_open_action -> "
+                      << st << "\n";
+            return 1;
+        }
+    }
     for (auto &scp : ros_services) {
         RosServiceChannel &sc = *scp;
         if (!sc.init_ros(node, sc.ros_type, sc.ros_service))
@@ -966,6 +1236,11 @@ int main(int argc, char **argv) {
         std::cout << "  srv " << sc.ros_service << " @ " << sc.ros_type << " <-> drm "
                   << sc.drm_request << "," << sc.drm_cancel << "," << sc.drm_event << "\n";
     }
+    for (const auto &scp : action_channels) {
+        const ActionChannel &sc = *scp;
+        std::cout << "  act " << sc.ros_action << " @ " << sc.ros_type << " <-> drm "
+                  << sc.drm_request << "," << sc.drm_cancel << "," << sc.drm_event << "\n";
+    }
     std::cout.flush();
 
     // Main loop: pump DRM -> ROS channels. A DRM read failure on one channel never
@@ -988,6 +1263,19 @@ int main(int argc, char **argv) {
             } else if (status != DRM_ERR_NO_SAMPLE && status != DRM_ERR_RETRY) {
                 std::cerr << "bridge: " << channel.drm_topic << ": read -> " << status
                           << " (missed " << missed << ")\n";
+            }
+        }
+        for (auto &scp : action_channels) {
+            if (scp->server == nullptr)
+                continue;
+            const uint64_t now_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+            const drm_status status = drm_rpc_server_step(scp->server, now_ns, nullptr);
+            if (status != DRM_OK && status != DRM_ERR_RETRY) {
+                std::cerr << "bridge: action " << scp->ros_action << ": step -> " << status
+                          << "\n";
             }
         }
         for (auto &scp : ros_services) {
@@ -1025,6 +1313,13 @@ int main(int argc, char **argv) {
                 break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    for (auto &scp : action_channels) {
+        if (scp->server != nullptr) {
+            (void)drm_rpc_server_close(scp->server);
+            scp->server = nullptr;
+        }
+        scp->bridge.reset();
     }
     for (auto &scp : ros_services) {
         if (scp->client != nullptr) {

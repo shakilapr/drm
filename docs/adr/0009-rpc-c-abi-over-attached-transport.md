@@ -103,7 +103,10 @@ Chosen: **Option A**.
   `rpc_abi_service_round_trip`, `rpc_abi_action_phases_round_trip`), bridge
   service mapping in both directions (`rpc_service_probe.sh`,
   `rpc_ros_to_drm_probe.sh`).
-- Open: action bridging and ROS-host end-to-end action test.
+  Bridge action mapping DRM → ROS (`rpc_action_probe.sh`) passes with
+  `rclcpp_action::GenericClient`; DRM action progress payloads carry action
+  state bytes.
+- Open: ROS action client → DRM action server and feedback forwarding.
 
 ## Confirmation
 
