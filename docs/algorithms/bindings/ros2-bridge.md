@@ -52,7 +52,9 @@ ROS→DRM and `ros:<topic>@<type>[;<flags>]=drm:<canonical>` for DRM→ROS, wher
   the process. Test: `bridge_refuses_non_message_type`.
 - **I-BR6 ExplicitQos**: reliability and durability are declared per channel; a
   latched topic must declare `transient_local` or it will not see the retained
-  sample. Test: `bridge_honours_declared_qos`.
+  sample. A `transient_local` subscription defaults RELIABLE (DDS latched
+  delivery requires it; e.g. `/tf_static`); an explicit `;best_effort` still
+  overrides. Test: `bridge_honours_declared_qos`.
 
 ## Functions
 
@@ -96,6 +98,7 @@ fn main(deployment_json, lock_dir, mappings) -> ExitCode {
 | DRM→ROS channel starts before its publisher | consumer waits, bounded (`I-BR4`) |
 | Declared type is a service/action interface | refuse with the rclcpp reason (`I-BR5`) |
 | Latched ROS topic without `transient_local` | no retained sample; declare the flag (`I-BR6`) |
+| Latched topic (`transient_local`) without `reliable` | subscription defaults RELIABLE so the retained sample is delivered (`I-BR6`) |
 | One channel's read/publish fails | other channels continue (isolation) |
 
 ## Test Matrix

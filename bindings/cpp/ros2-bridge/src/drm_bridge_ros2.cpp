@@ -159,7 +159,13 @@ bool channel_is_best_effort(const Channel &channel) {
     if (channel.direction == Direction::ToDrm) {
         if (channel.reliable_flag)
             return false;
-        return true;
+        if (channel.best_effort_flag)
+            return true;
+        // DDS latched delivery (TRANSIENT_LOCAL) is only meaningful over a
+        // RELIABLE endpoint; a `;transient_local` subscription with the
+        // subscription default (BEST_EFFORT) silently misses the retained
+        // sample (e.g. `/tf_static`). Latched subscriptions default RELIABLE.
+        return !channel.transient_local;
     }
     if (channel.best_effort_flag)
         return true;
@@ -173,6 +179,8 @@ std::string reliability_reason(const Channel &channel) {
             return "flag `;reliable`";
         if (channel.best_effort_flag)
             return "flag `;best_effort`";
+        if (channel.transient_local)
+            return "default for a latched subscription";
         return "default for a subscription";
     }
     if (channel.best_effort_flag)
@@ -426,7 +434,8 @@ int main(int argc, char **argv) {
                   << channel.ros_topic << ": "
                   << (channel_is_best_effort(channel) ? "BEST_EFFORT" : "RELIABLE") << " ("
                   << reliability_reason(channel) << ")\n";
-        if (channel.direction == Direction::ToDrm && !channel_is_best_effort(channel)) {
+        if (channel.direction == Direction::ToDrm && !channel_is_best_effort(channel)
+            && !channel.transient_local) {
             // A RELIABLE subscription accepts nothing from a BEST_EFFORT publisher,
             // which is what every ROS sensor driver uses. rclcpp's own warning does
             // not connect the symptom to the fix, so name the topic and the flag.
