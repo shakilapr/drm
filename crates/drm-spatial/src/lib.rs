@@ -40,6 +40,7 @@ pub mod history;
 pub mod plan;
 pub mod proximity;
 pub mod query;
+pub mod tf2;
 pub mod tolerance;
 pub mod transform;
 pub mod types;

@@ -15,6 +15,7 @@ crate-type = ["rlib", "cdylib"]
 [dependencies]
 drm-types = { path = "../drm-types" }
 drm-core = { path = "../drm-core" }
+drm-spatial = { path = "../drm-spatial" }
 
 [lints]
 workspace = true

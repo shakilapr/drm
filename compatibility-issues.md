@@ -11,9 +11,8 @@ Verdict up front: **renaming topics and patching each ROS codebase is necessary
 but not sufficient.** Four of the blockers are in DRM's own model, and one of
 them cannot be fixed by renaming at any cost.
 
-Status after the fix round: 8 of 10 closed (1, 2, 4, 5, 7, 8, 9, 10). Still open
-and genuinely structural: **3** (no services/actions in the C ABI), **6**
-(federated `/tf` vs single-writer and Spatial not in the ABI).
+Status after the fix round: 9 of 10 addressed (1, 2, 4, 5, 6, 7, 8, 9, 10).
+Still open and genuinely structural: **3** (no services/actions in the C ABI).
 Those are not renaming problems and not bugs — they are missing capability. They are listed in
 [Part 1](#part-1--blockers-in-drm-not-in-the-renaming) below; the mechanical
 renaming work is [Part 2](#part-2--what-renaming-does-fix).
@@ -29,7 +28,7 @@ renaming work is [Part 2](#part-2--what-renaming-does-fix).
 | 3 | No services or actions in the C ABI (279 + 41 unreachable) | DRM C ABI | **No** — missing capability, untouched |
 | 4 | Payload bound is static and per-topic; ROS messages are unbounded | DRM model vs ROS | **Addressed** — the Phase 5 translator assigns explicit bounds per message/field from a `BoundsPolicy` (CLI-overridable); the static per-topic bound remains the DRM memory model by design |
 | 5 | QoS: a RELIABLE subscriber silently receives nothing from a BEST_EFFORT publisher, which is the default for every sensor driver | bridge default | **Fixed** — subscriptions default BEST_EFFORT |
-| 6 | tf2 cannot be replaced: `/tf` is federated (N publishers), DRM is single-writer per topic; and DRM Spatial is Rust-only, not in the C ABI | DRM runtime + ABI | No |
+| 6 | tf2 cannot be replaced: `/tf` is federated (N publishers), DRM is single-writer per topic; and DRM Spatial is Rust-only, not in the C ABI | DRM runtime + ABI | **Addressed** — the bridge absorbs federated ROS publishers into one DRM writer; `drm-spatial::tf2` and the append-only C ABI group `drm_spatial_*` ingest/export `TFMessage` CDR, enforce frame ownership and edge single-writer authority, and `TFMessage` is now expressible (Phase 4); the generic bridge still carries `/tf` opaquely |
 | 7 | A DRM application cannot decode a bridged payload — no CDR codec anywhere in the repo | DRM core | **Fixed** — `drm-cdr` decodes CDR_LE with a LaserScan example |
 | 8 | `drm build` never runs the full verifier, so `V-ID`'s topic-canonicality rule (and all of V-MEM/V-RT/V-RPC) are unreachable | toolchain | **Fixed** — `build --verify` runs all 11 checks |
 | 9 | Every invalid `.drm` file also reports a spurious `empty-file`; the model error prints only a *count* of defects | toolchain | n/a — **fixed** in this change |

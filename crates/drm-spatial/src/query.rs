@@ -208,6 +208,16 @@ impl QueryEngine {
         &self.forest
     }
 
+    /// Mutable access to the forest (used by adapters that declare permitted
+    /// frames before queries; compiled plans invalidate on topology change).
+    /// REQ: REQ-SPATIAL-010, REQ-SPATIAL-008.
+    #[must_use]
+    pub fn forest_mut(&mut self) -> &mut SpaceForest {
+        self.plans.clear();
+        self.cached.clear();
+        &mut self.forest
+    }
+
     /// Attaches a time-based history to dynamic edge `edge` (`REQ-SPATIAL-033`).
     /// REQ: REQ-SPATIAL-033.
     pub fn attach_history(&mut self, edge: u32, history: TimeHistory) {

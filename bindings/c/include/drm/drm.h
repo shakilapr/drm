@@ -196,6 +196,38 @@ drm_status drm_attached_borrow_next(drm_attached *handle, drm_borrow_view *out,
  * pending required-sequential acknowledgement). */
 drm_status drm_attached_borrow_release(drm_attached *handle, uint32_t token);
 
+/* Spatial ↔ ROS 2 tf2 adapter (Phase 6). Opaque adapter over DRM Spatial;
+ * clock domain codes: 0 host monotonic, 1 device (with device id), 2 PTP,
+ * 3 GNSS, 4 sim/replay. */
+typedef struct drm_spatial_adapter drm_spatial_adapter;
+typedef struct drm_tf_sample {
+    double translation[3];
+    double rotation[4];
+    uint64_t stamp_ns;
+} drm_tf_sample;
+
+drm_status drm_spatial_open(uint32_t edge_count, uint32_t stamp_domain, uint16_t stamp_device,
+                            uint32_t stamp_epoch, uint32_t receive_domain,
+                            uint16_t receive_device, uint32_t receive_epoch,
+                            drm_spatial_adapter **out);
+drm_status drm_spatial_close(drm_spatial_adapter *handle);
+drm_status drm_spatial_register_static(drm_spatial_adapter *handle, const char *parent,
+                                       const char *child, const double *translation,
+                                       const double *rotation);
+drm_status drm_spatial_register_dynamic(drm_spatial_adapter *handle, const char *parent,
+                                        const char *child, uint32_t edge, const char *lock_dir,
+                                        uint64_t node_id);
+drm_status drm_spatial_apply_tf_message(drm_spatial_adapter *handle, const uint8_t *payload,
+                                        size_t len, uint64_t receive_ns, uint32_t *out_accepted);
+drm_status drm_spatial_export_latest(drm_spatial_adapter *handle, const char *target,
+                                     const char *reference, uint64_t now_ns,
+                                     drm_tf_sample *out);
+drm_status drm_spatial_encode_tf_latest(drm_spatial_adapter *handle, const char *target,
+                                        const char *reference, uint64_t now_ns, uint8_t *buf,
+                                        size_t cap, size_t *out_len);
+drm_status drm_spatial_encode_tf_static(drm_spatial_adapter *handle, uint8_t *buf, size_t cap,
+                                        size_t *out_len);
+
 #ifdef __cplusplus
 }
 #endif
