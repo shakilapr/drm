@@ -122,6 +122,39 @@ pub enum Type {
         /// Variant names, declaration order.
         variants: Vec<String>,
     },
+    /// A named record declared above the reference.
+    Record {
+        /// Record name.
+        name: String,
+    },
+    /// `Rec[N]` — fixed array of record blocks.
+    RecordFixedArray {
+        /// Record name.
+        record: String,
+        /// Exact element count.
+        n: u32,
+    },
+    /// `Rec[<=N]` — bounded array of record blocks.
+    RecordBounded {
+        /// Record name.
+        record: String,
+        /// Upper bound on element count.
+        max: u32,
+    },
+    /// `string[M][N]` — fixed array of bounded strings.
+    StringFixedArray {
+        /// Per-element byte capacity.
+        elem_max: u32,
+        /// Exact element count.
+        n: u32,
+    },
+    /// `string[M][<=N]` — bounded array of bounded strings.
+    StringBoundedArray {
+        /// Per-element byte capacity.
+        elem_max: u32,
+        /// Upper bound on element count.
+        max: u32,
+    },
 }
 
 /// Semantic annotation value (preserved through canonical render, I4).
@@ -218,22 +251,43 @@ pub struct Attribute {
     pub span: Span,
 }
 
-/// Parsed topic file: attributes then fields; no path, no transport knowledge.
-/// Semantic equality (I4): attribute order is canonical (fixed key order —
-/// `render_canonical` reorders), field order is declaration order; spans are
-/// excluded.
-/// REQ: REQ-TOOL-032.
+/// Parsed topic file: records, then attributes, then fields; no path, no
+/// transport knowledge. Semantic equality (I4): attribute order is canonical
+/// (fixed key order — `render_canonical` reorders), record and field order are
+/// declaration order; spans are excluded.
+/// REQ: REQ-TOOL-032, REQ-TOOL-085.
 #[derive(Debug, Clone, Default)]
 pub struct TopicFile {
+    /// Named record declarations, declaration order.
+    pub records: Vec<RecordDef>,
     /// Topic attributes, declaration order.
     pub attrs: Vec<Attribute>,
     /// Field declarations, declaration order.
     pub fields: Vec<Field>,
 }
 
+/// A named record declaration: fixed-shape nested struct.
+/// REQ: REQ-TOOL-085.
+#[derive(Debug, Clone)]
+pub struct RecordDef {
+    /// Record name.
+    pub name: String,
+    /// Field declarations, declaration order.
+    pub fields: Vec<Field>,
+    /// Name span (diagnostics only; excluded from semantic equality).
+    pub span: Span,
+}
+
+impl PartialEq for RecordDef {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.fields == other.fields
+    }
+}
+
 impl PartialEq for TopicFile {
     fn eq(&self, other: &Self) -> bool {
         self.attrs.len() == other.attrs.len()
+            && self.records == other.records
             && self.fields == other.fields
             && [
                 AttrKey::History,
@@ -300,7 +354,11 @@ pub fn parse_text(text: &str) -> Result<TopicFile, Vec<Diagnostic>> {
     // already reported a defect, the AST is empty *because* of that defect, and
     // a second, cascading diagnostic only inflates the count the caller shows
     // ("2 defect(s)" for one real problem). Report the cause, not the symptom.
-    if diags.is_empty() && file.attrs.is_empty() && file.fields.is_empty() {
+    if diags.is_empty()
+        && file.attrs.is_empty()
+        && file.fields.is_empty()
+        && file.records.is_empty()
+    {
         diags.push(Diagnostic {
             span: Span {
                 line: 1,
@@ -319,13 +377,52 @@ pub fn parse_text(text: &str) -> Result<TopicFile, Vec<Diagnostic>> {
 }
 
 /// Local validation only — everything decidable from [`TopicFile`] alone:
-/// duplicate fields, enum shape, attribute ranges, encoding scale.
-/// REQ: REQ-TOOL-031, REQ-TOOL-033, REQ-TOOL-034.
+/// duplicate fields, enum shape, attribute ranges, encoding scale, record
+/// declarations.
+/// REQ: REQ-TOOL-031, REQ-TOOL-033, REQ-TOOL-034, REQ-TOOL-085.
 #[must_use]
 pub fn validate(f: &TopicFile) -> Vec<Diagnostic> {
     let mut d = Vec::new();
+    let mut record_names = HashSet::new();
+    for rec in &f.records {
+        if !record_names.insert(rec.name.as_str()) {
+            d.push(Diagnostic {
+                span: rec.span,
+                reason: Reason::DuplicateRecord,
+            });
+        }
+        if rec.fields.is_empty() {
+            d.push(Diagnostic {
+                span: rec.span,
+                reason: Reason::RecordEmpty,
+            });
+        }
+        validate_fields(&rec.fields, &mut d);
+    }
+    validate_fields(&f.fields, &mut d);
+    for a in &f.attrs {
+        match &a.value {
+            AttrValue::Depth(0) | AttrValue::Size(0) => d.push(Diagnostic {
+                span: a.span,
+                reason: Reason::BadAttributeValue,
+            }),
+            AttrValue::Encoding(spec) if spec.scale <= 0.0 || !spec.scale.is_finite() => {
+                d.push(Diagnostic {
+                    span: a.span,
+                    reason: Reason::EncodingInvalid,
+                });
+            }
+            _ => {}
+        }
+    }
+    d
+}
+
+/// Field-level local checks shared by records and topic fields.
+/// REQ: REQ-TOOL-031, REQ-TOOL-034, REQ-TOOL-085.
+fn validate_fields(fields: &[Field], d: &mut Vec<Diagnostic>) {
     let mut names = HashSet::new();
-    for field in &f.fields {
+    for field in fields {
         if !names.insert(field.name.as_str()) {
             d.push(Diagnostic {
                 span: field.span,
@@ -358,22 +455,6 @@ pub fn validate(f: &TopicFile) -> Vec<Diagnostic> {
             }
         }
     }
-    for a in &f.attrs {
-        match &a.value {
-            AttrValue::Depth(0) | AttrValue::Size(0) => d.push(Diagnostic {
-                span: a.span,
-                reason: Reason::BadAttributeValue,
-            }),
-            AttrValue::Encoding(spec) if spec.scale <= 0.0 || !spec.scale.is_finite() => {
-                d.push(Diagnostic {
-                    span: a.span,
-                    reason: Reason::EncodingInvalid,
-                });
-            }
-            _ => {}
-        }
-    }
-    d
 }
 
 fn invalid_utf8_at(src: &[u8], upto: usize) -> Diagnostic {
@@ -444,9 +525,14 @@ impl P {
                     self.next();
                 }
                 Tok::At => self.parse_attr(diags),
+                Tok::Ident(s) if s == "record" && self.is_record_decl() => {
+                    self.parse_record(diags);
+                }
                 Tok::Ident(_) => {
                     self.fields_seen = true;
-                    self.parse_field(diags);
+                    if let Some(field) = self.parse_field(diags) {
+                        self.file.fields.push(field);
+                    }
                 }
                 _ => {
                     let span = self.peek().span;
@@ -455,6 +541,80 @@ impl P {
                 }
             }
         }
+    }
+
+    /// True when the current `record` identifier starts a record declaration
+    /// (`record <Name> {`), not a field named `record`.
+    fn is_record_decl(&self) -> bool {
+        let name = self.toks.get(self.pos + 1).map(|t| &t.tok);
+        let brace = self.toks.get(self.pos + 2).map(|t| &t.tok);
+        matches!(name, Some(Tok::Ident(_))) && matches!(brace, Some(Tok::LBrace))
+    }
+
+    /// Parses `record <Name> { field* }`; the record joins the file's record
+    /// table, so later references resolve to it (declaration-before-use).
+    /// REQ: REQ-TOOL-085.
+    fn parse_record(&mut self, diags: &mut Vec<Diagnostic>) {
+        let _kw = self.next();
+        let name_tok = self.next();
+        let name_span = name_tok.span;
+        let name = if let Tok::Ident(s) = &name_tok.tok {
+            s.clone()
+        } else {
+            push(diags, name_span, Reason::MissingColon);
+            self.skip_line();
+            return;
+        };
+        let open = self.next();
+        if open.tok != Tok::LBrace {
+            push(diags, open.span, Reason::TrailingGarbage);
+            self.skip_line();
+            return;
+        }
+        // Header line ends after `{`; newlines inside the body are free.
+        match &self.peek().tok {
+            Tok::Newline => {
+                self.next();
+            }
+            Tok::Eof => {}
+            _ => {
+                let span = self.peek().span;
+                push(diags, span, Reason::TrailingGarbage);
+                self.skip_line();
+            }
+        }
+        let mut fields = Vec::new();
+        loop {
+            match &self.peek().tok {
+                Tok::Newline => {
+                    self.next();
+                }
+                Tok::RBrace => {
+                    self.next();
+                    break;
+                }
+                Tok::Eof => {
+                    push(diags, open.span, Reason::UnterminatedRecord);
+                    break;
+                }
+                Tok::Ident(_) => {
+                    if let Some(field) = self.parse_field(diags) {
+                        fields.push(field);
+                    }
+                }
+                _ => {
+                    let span = self.peek().span;
+                    push(diags, span, Reason::TrailingGarbage);
+                    self.skip_line();
+                }
+            }
+        }
+        self.expect_line_end(diags);
+        self.file.records.push(RecordDef {
+            name,
+            fields,
+            span: name_span,
+        });
     }
 
     fn skip_line(&mut self) {
@@ -646,7 +806,7 @@ impl P {
         Some(EncodingSpec { ty, scale })
     }
 
-    fn parse_field(&mut self, diags: &mut Vec<Diagnostic>) {
+    fn parse_field(&mut self, diags: &mut Vec<Diagnostic>) -> Option<Field> {
         let name_tok = self.next();
         let name_span = name_tok.span;
         let name = if let Tok::Ident(s) = &name_tok.tok {
@@ -654,62 +814,32 @@ impl P {
         } else {
             push(diags, name_span, Reason::UnknownType);
             self.skip_line();
-            return;
+            return None;
         };
         let colon = self.next();
         if colon.tok != Tok::Colon {
             push(diags, colon.span, Reason::MissingColon);
             self.skip_line();
-            return;
+            return None;
         }
-        let Some(ty) = self.parse_type(diags) else {
-            return;
-        };
+        let ty = self.parse_type(diags)?;
         let annotations = if self.peek().tok == Tok::LBrace {
-            match self.parse_annotations(diags) {
-                Some(a) => a,
-                None => return,
-            }
+            self.parse_annotations(diags)?
         } else {
             Vec::new()
         };
         self.expect_line_end(diags);
-        self.file.fields.push(Field {
+        Some(Field {
             name,
             ty,
             annotations,
             span: name_span,
-        });
+        })
     }
 
-    fn parse_type(&mut self, diags: &mut Vec<Diagnostic>) -> Option<Type> {
-        let t = self.next();
-        let Tok::Ident(s) = t.tok else {
-            push(diags, t.span, Reason::UnknownType);
-            self.skip_line();
-            return None;
-        };
-        if s == "enum" {
-            return self.parse_enum_body(diags, t.span);
-        }
-        if s == "string" || s == "bytes" {
-            let ty = self.parse_sized(diags, &s, t.span)?;
-            if self.peek().tok == Tok::LBracket {
-                push(diags, self.peek().span, Reason::ArrayDepthExceeded);
-                self.skip_line();
-                return None;
-            }
-            return Some(ty);
-        }
-        let Some(prim) = Prim::from_name(&s) else {
-            push(diags, t.span, Reason::UnknownType);
-            self.skip_line();
-            return None;
-        };
-        if self.peek().tok != Tok::LBracket {
-            return Some(Type::Prim(prim));
-        }
-        self.next();
+    /// Parses `[N]` or `[<=N]` after the opening bracket has been consumed.
+    /// Returns `(bounded, n)`. REQ: REQ-TOOL-034, REQ-TOOL-086.
+    fn parse_array_len(&mut self, diags: &mut Vec<Diagnostic>) -> Option<(bool, u32)> {
         let size_tok = self.next();
         let (bounded, n) = match size_tok.tok {
             Tok::Int(n) => (false, n),
@@ -744,15 +874,80 @@ impl P {
             self.skip_line();
             return None;
         }
+        Some((bounded, n))
+    }
+
+    fn parse_type(&mut self, diags: &mut Vec<Diagnostic>) -> Option<Type> {
+        let t = self.next();
+        let Tok::Ident(s) = t.tok else {
+            push(diags, t.span, Reason::UnknownType);
+            self.skip_line();
+            return None;
+        };
+        if s == "enum" {
+            return self.parse_enum_body(diags, t.span);
+        }
+        if s == "string" || s == "bytes" {
+            let ty = self.parse_sized(diags, &s, t.span)?;
+            if self.peek().tok != Tok::LBracket {
+                return Some(ty);
+            }
+            let Type::String { max: elem_max } = ty else {
+                // `bytes` has no array form: one level only, and not over bytes.
+                push(diags, self.peek().span, Reason::ArrayDepthExceeded);
+                self.skip_line();
+                return None;
+            };
+            self.next();
+            let (bounded, n) = self.parse_array_len(diags)?;
+            if self.peek().tok == Tok::LBracket {
+                push(diags, self.peek().span, Reason::ArrayDepthExceeded);
+                self.skip_line();
+                return None;
+            }
+            return Some(if bounded {
+                Type::StringBoundedArray { elem_max, max: n }
+            } else {
+                Type::StringFixedArray { elem_max, n }
+            });
+        }
+        if let Some(prim) = Prim::from_name(&s) {
+            if self.peek().tok != Tok::LBracket {
+                return Some(Type::Prim(prim));
+            }
+            self.next();
+            let (bounded, n) = self.parse_array_len(diags)?;
+            if self.peek().tok == Tok::LBracket {
+                push(diags, self.peek().span, Reason::ArrayDepthExceeded);
+                self.skip_line();
+                return None;
+            }
+            return Some(if bounded {
+                Type::Bounded { elem: prim, max: n }
+            } else {
+                Type::FixedArray { elem: prim, n }
+            });
+        }
+        // Named record: must be declared above this reference.
+        if !self.file.records.iter().any(|r| r.name == s) {
+            push(diags, t.span, Reason::UnknownType);
+            self.skip_line();
+            return None;
+        }
+        if self.peek().tok != Tok::LBracket {
+            return Some(Type::Record { name: s });
+        }
+        self.next();
+        let (bounded, n) = self.parse_array_len(diags)?;
         if self.peek().tok == Tok::LBracket {
             push(diags, self.peek().span, Reason::ArrayDepthExceeded);
             self.skip_line();
             return None;
         }
         Some(if bounded {
-            Type::Bounded { elem: prim, max: n }
+            Type::RecordBounded { record: s, max: n }
         } else {
-            Type::FixedArray { elem: prim, n }
+            Type::RecordFixedArray { record: s, n }
         })
     }
 

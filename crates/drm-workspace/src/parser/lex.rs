@@ -73,6 +73,9 @@ struct Lexer<'t, 'd> {
     offset: usize,
     mode: Mode,
     prev_enum: bool,
+    /// Record-header brace tracking: 0 none, 1 saw `record`, 2 saw its name.
+    /// A `{` at state 2 opens a record body (normal mode), not annotations.
+    record_header: u8,
 }
 
 /// Lexes the whole (already `\r\n`-normalized, BOM-stripped) text into a token
@@ -88,6 +91,7 @@ pub fn tokenize(text: &str, diags: &mut Vec<Diagnostic>) -> Vec<TokSpanned> {
         offset: 0,
         mode: Mode::Normal,
         prev_enum: false,
+        record_header: 0,
     };
     let mut out = Vec::new();
     loop {
@@ -128,8 +132,22 @@ impl Lexer<'_, '_> {
 
     fn emit(&mut self, tok: Tok) -> TokSpanned {
         let span = self.here();
-        self.prev_enum = matches!(&tok, Tok::Ident(s) if s == "enum");
+        self.note(&tok);
         TokSpanned { tok, span }
+    }
+
+    /// Updates token-context state used by the lexer's mode switches.
+    fn note(&mut self, tok: &Tok) {
+        self.prev_enum = matches!(tok, Tok::Ident(s) if s == "enum");
+        if matches!(tok, Tok::LBrace) {
+            self.record_header = 0;
+        } else if matches!(tok, Tok::Ident(s) if s == "record") && self.record_header == 0 {
+            self.record_header = 1;
+        } else if matches!(tok, Tok::Ident(_)) && self.record_header == 1 {
+            self.record_header = 2;
+        } else {
+            self.record_header = 0;
+        }
     }
 
     fn next(&mut self) -> TokSpanned {
@@ -175,9 +193,10 @@ impl Lexer<'_, '_> {
                 }
                 '{' => {
                     self.bump();
-                    if self.mode == Mode::Normal && !self.prev_enum {
+                    if self.mode == Mode::Normal && !self.prev_enum && self.record_header != 2 {
                         // Field-annotation or encoding-spec brace: values inside
-                        // switch to annotation-value mode (enum bodies stay normal).
+                        // switch to annotation-value mode (enum and record bodies
+                        // stay normal).
                         self.mode = Mode::Annotation;
                     }
                     return self.emit(Tok::LBrace);
@@ -225,7 +244,7 @@ impl Lexer<'_, '_> {
     }
 
     fn emit_at(&mut self, span: Span, tok: Tok) -> TokSpanned {
-        self.prev_enum = matches!(&tok, Tok::Ident(s) if s == "enum");
+        self.note(&tok);
         TokSpanned { tok, span }
     }
 

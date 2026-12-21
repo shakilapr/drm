@@ -355,7 +355,7 @@ pub fn build(tree: &TreeInput) -> Result<WorkspaceModel, Vec<ModelError>> {
         for (stem, src) in &stems {
             let topic: TopicName = format!("{name}/{stem}");
             match parser::parse_bytes(src) {
-                Ok(schema) => match canon::layout_struct(&schema.fields) {
+                Ok(schema) => match canon::layout_struct_with(&schema.fields, &schema.records) {
                     Ok(layout) => {
                         let attrs = attrs_of(&schema);
                         model.topics.insert(

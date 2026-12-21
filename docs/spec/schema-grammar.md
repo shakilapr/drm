@@ -9,7 +9,8 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 ## Production summary
 
 ```ebnf
-file := topic-attr* field* EOF
+file := record-decl* topic-attr* field* EOF
+record-decl := 'record' ident '{' NEWLINE field* '}' NEWLINE
 topic-attr := '@' attr-name ':' attr-value NEWLINE
 attr-name := 'history' | 'pool_size' | 'overflow' | 'encoding'
 attr-value := 'latest' | int | 'overwrite' | 'reject' | encoding-spec
@@ -17,9 +18,14 @@ encoding-spec := '{' 'type' ':' prim ',' 'scale' ':' number '}'
 field := ident ':' type annotations? NEWLINE
 type := prim
  | 'string' '[' int ']'
+ | 'string' '[' int ']' '[' int ']'          ; fixed array of bounded strings
+ | 'string' '[' int ']' '[' '<=' int ']'     ; bounded array of bounded strings
  | 'bytes' '[' '<=' int ']'
  | prim '[' int ']'          ; fixed array of prim (depth ≤ 1)
  | prim '[' '<=' int ']'     ; bounded variable array of prim (depth ≤ 1)
+ | ident                     ; named record (declared above)
+ | ident '[' int ']'         ; fixed array of records
+ | ident '[' '<=' int ']'    ; bounded variable array of records
  | 'enum' '{' variant (',' variant)* '}'
 variant := ident
 ident := [a-zA-Z_][a-zA-Z0-9_]*
@@ -31,10 +37,18 @@ annot-value := number | annot-token | '[' number ',' number ']' | '"' [^"]* '"'
 annot-token := [^,}]+        ; bare token, e.g. unit `m/s`
 ```
 
+Record declarations precede topic fields; a record may reference only records
+declared before it (no forward references, therefore no cycles). A record
+contains fields only (no attributes, no nested record declarations).
+
 ## Restrictions (dedicated diagnostics)
 
 - Unbounded `string` / `bytes` / arrays are rejected on the data plane.
-- Nesting depth > 1 (`array-depth-exceeded`); arrays only over prims.
+- Arrays of prims nest at most one level; a bounded string may take one array
+  level (`string[M][N]` or `string[M][<=N]`); records may be scalars or one
+  array level (`Rec[N]`/`Rec[<=N]`). Deeper nesting is `array-depth-exceeded`.
+- Records are declared before use (an undeclared name is `unknown-type`); duplicate
+  names are `duplicate-record`; an empty record is `record-empty`.
 - Enum: > 256 variants (`enum-too-large`), empty (`enum-empty`).
 - `@` attributes: unknown, duplicate, or after the first field are rejected.
 - `scale <= 0` (`encoding-invalid`).

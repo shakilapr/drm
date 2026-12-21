@@ -6,8 +6,8 @@
 
 use std::fmt::Write as _;
 
-use crate::canon::{Region, StructLayout, variable_parts};
-use crate::parser::Field;
+use crate::canon::{Region, StructLayout, variable_parts_with};
+use crate::parser::{Field, RecordDef};
 
 /// Deterministic JSON render of the layout (`emit_layout_json`, canon-codec
 /// §Functions): per-slot `{name, region, offset, size, align}` (body offsets
@@ -18,6 +18,18 @@ use crate::parser::Field;
 /// REQ: REQ-TOOL-042.
 #[must_use]
 pub fn emit_layout_json(schema: &str, fields: &[Field], sl: &StructLayout) -> String {
+    emit_layout_json_with(schema, fields, &[], sl)
+}
+
+/// [`emit_layout_json`] with record declarations available for variable-member
+/// geometry. REQ: REQ-TOOL-042, REQ-TOOL-086.
+#[must_use]
+pub fn emit_layout_json_with(
+    schema: &str,
+    fields: &[Field],
+    records: &[RecordDef],
+    sl: &StructLayout,
+) -> String {
     let mut out = String::with_capacity(256);
     out.push_str("{\n");
     out.push_str(
@@ -51,7 +63,8 @@ pub fn emit_layout_json(schema: &str, fields: &[Field], sl: &StructLayout) -> St
     let vars: Vec<(&str, u64, u64, u64)> = fields
         .iter()
         .filter_map(|f| {
-            variable_parts(&f.ty).map(|(es, ea, max)| (f.name.as_str(), max, es, u64::from(ea)))
+            variable_parts_with(&f.ty, records)
+                .map(|(es, ea, max)| (f.name.as_str(), max, es, u64::from(ea)))
         })
         .collect();
     for (i, (name, max, elem_size, elem_align)) in vars.iter().enumerate() {

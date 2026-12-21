@@ -8,9 +8,22 @@ use std::fmt::Write as _;
 
 use crate::canon::{self, Region};
 use crate::model::{NodeEntry, TopicEntry, WorkspaceModel};
-use crate::parser::{Prim, Type};
+use crate::parser::{Field, Prim, RecordDef, Type};
 
 use super::{GenKind, Lang, out_path};
+
+/// Record layout resolved from the topic's declarations; the model already
+/// validated every reference, so an unresolved record yields an empty layout
+/// rather than a panic.
+/// REQ: REQ-TOOL-085.
+fn record_layout(entry: &TopicEntry, name: &str) -> canon::StructLayout {
+    canon::record_layout(&entry.schema.records, name).unwrap_or(canon::StructLayout {
+        header_end: 0,
+        sample_max: 0,
+        struct_align: 1,
+        members: Vec::new(),
+    })
+}
 
 /// C identifier derived from a topic path or node name (non-alphanumerics
 /// become `_`, lowercased, `drm` prefixed). REQ: REQ-TOOL-029.
@@ -300,11 +313,11 @@ fn emit_helpers(s: &mut String, p: &str, t: &LangTypes) {
     let _ = writeln!(s, "}}");
 }
 
-/// Emits the C struct definition (one member per schema field).
-/// REQ: REQ-BIND-011.
-fn emit_struct(s: &mut String, p: &str, entry: &TopicEntry) {
-    let _ = writeln!(s, "typedef struct {p} {{");
-    for field in &entry.schema.fields {
+/// Emits the C struct definition for a field list (one member per schema field).
+/// REQ: REQ-BIND-011, REQ-TOOL-085, REQ-TOOL-086.
+fn emit_struct_fields(s: &mut String, p: &str, ty: &str, fields: &[Field], _records: &[RecordDef]) {
+    let _ = writeln!(s, "typedef struct {ty} {{");
+    for field in fields {
         match &field.ty {
             Type::Prim(prim) => {
                 let _ = writeln!(s, "    {} {};", c_type(*prim), field.name);
@@ -327,24 +340,186 @@ fn emit_struct(s: &mut String, p: &str, entry: &TopicEntry) {
                 let _ = writeln!(s, "    uint32_t {}_len;", field.name);
                 let _ = writeln!(s, "    {} {}[{}];", c_type(*elem), field.name, max);
             }
+            Type::Record { name } => {
+                let _ = writeln!(s, "    {p}_{name} {};", field.name);
+            }
+            Type::RecordFixedArray { record, n } => {
+                let _ = writeln!(s, "    {p}_{record} {}[{}];", field.name, n);
+            }
+            Type::RecordBounded { record, max } => {
+                let _ = writeln!(s, "    uint32_t {}_len;", field.name);
+                let _ = writeln!(s, "    {p}_{record} {}[{}];", field.name, max);
+            }
+            Type::StringFixedArray { elem_max, n } => {
+                let _ = writeln!(s, "    uint32_t {}_len[{}];", field.name, n);
+                let _ = writeln!(s, "    char {}[{}][{}];", field.name, n, elem_max);
+            }
+            Type::StringBoundedArray { elem_max, max } => {
+                let _ = writeln!(s, "    uint32_t {}_len;", field.name);
+                let _ = writeln!(s, "    uint32_t {}_elen[{}];", field.name, max);
+                let _ = writeln!(s, "    char {}[{}][{}];", field.name, max, elem_max);
+            }
         }
     }
-    let _ = writeln!(s, "}} {p};");
+    let _ = writeln!(s, "}} {ty};");
 }
 
-/// Offset of a fixed (header-region) field. REQ: REQ-TOOL-042.
-fn header_offset(entry: &TopicEntry, name: &str) -> u64 {
-    entry
-        .layout
+/// Emits the C struct definition (one member per schema field).
+/// REQ: REQ-BIND-011.
+fn emit_struct(s: &mut String, p: &str, entry: &TopicEntry) {
+    emit_struct_fields(s, p, p, &entry.schema.fields, &entry.schema.records);
+}
+
+/// Offset of a fixed (header-region) field in a layout. REQ: REQ-TOOL-042.
+fn layout_header_offset(layout: &canon::StructLayout, name: &str) -> u64 {
+    layout
         .members
         .iter()
         .find(|m| m.region == Region::Header && m.name == name)
         .map_or(0, |m| m.offset)
 }
 
+/// Offset of a fixed (header-region) field. REQ: REQ-TOOL-042.
+fn header_offset(entry: &TopicEntry, name: &str) -> u64 {
+    layout_header_offset(&entry.layout, name)
+}
+
+/// Emits C/C++ record structs and their encode/decode helpers, in declaration
+/// order (a record only references records declared above it).
+/// REQ: REQ-TOOL-085, REQ-TOOL-086.
+#[allow(clippy::too_many_lines)]
+fn emit_c_records(s: &mut String, p: &str, entry: &TopicEntry, cpp: bool) {
+    for rec in &entry.schema.records {
+        let ty = format!("{p}_{}", rec.name);
+        if cpp {
+            let _ = writeln!(s, "struct {} {{", rec.name);
+            for field in &rec.fields {
+                match &field.ty {
+                    Type::Prim(prim) => {
+                        let _ = writeln!(s, "    {} {} = 0;", cpp_type(*prim), field.name);
+                    }
+                    Type::Enum { .. } => {
+                        let _ = writeln!(s, "    std::uint8_t {} = 0;", field.name);
+                    }
+                    Type::FixedArray { elem, n } => {
+                        let _ = writeln!(
+                            s,
+                            "    std::array<{}, {}> {} = {{}};",
+                            cpp_type(*elem),
+                            n,
+                            field.name
+                        );
+                    }
+                    Type::String { max } => {
+                        let _ = writeln!(s, "    std::uint32_t {}_len = 0;", field.name);
+                        let _ = writeln!(s, "    char {}[{}] = {{}};", field.name, max);
+                    }
+                    Type::Bytes { max } => {
+                        let _ = writeln!(s, "    std::uint32_t {}_len = 0;", field.name);
+                        let _ = writeln!(s, "    std::uint8_t {}[{}] = {{}};", field.name, max);
+                    }
+                    Type::Bounded { elem, max } => {
+                        let _ = writeln!(s, "    std::uint32_t {}_len = 0;", field.name);
+                        let _ = writeln!(
+                            s,
+                            "    std::array<{}, {}> {} = {{}};",
+                            cpp_type(*elem),
+                            max,
+                            field.name
+                        );
+                    }
+                    Type::Record { name } => {
+                        let _ = writeln!(s, "    {name} {} = {{}};", field.name);
+                    }
+                    Type::RecordFixedArray { record, n } => {
+                        let _ = writeln!(s, "    std::array<{record}, {n}> {} = {{}};", field.name);
+                    }
+                    Type::RecordBounded { record, max } => {
+                        let _ = writeln!(s, "    std::uint32_t {}_len = 0;", field.name);
+                        let _ =
+                            writeln!(s, "    std::array<{record}, {max}> {} = {{}};", field.name);
+                    }
+                    Type::StringFixedArray { elem_max, n } => {
+                        let _ = writeln!(s, "    std::uint32_t {}_len[{}] = {{}};", field.name, n);
+                        let _ = writeln!(s, "    char {}[{}][{}] = {{}};", field.name, n, elem_max);
+                    }
+                    Type::StringBoundedArray { elem_max, max } => {
+                        let _ = writeln!(s, "    std::uint32_t {}_len = 0;", field.name);
+                        let _ =
+                            writeln!(s, "    std::uint32_t {}_elen[{}] = {{}};", field.name, max);
+                        let _ =
+                            writeln!(s, "    char {}[{}][{}] = {{}};", field.name, max, elem_max);
+                    }
+                }
+            }
+            let _ = writeln!(s, "}};");
+        } else {
+            emit_struct_fields(s, p, &ty, &rec.fields, &entry.schema.records);
+        }
+        let sl = record_layout(entry, &rec.name);
+        let vars = variables_for(&rec.fields, &sl, &entry.schema.records);
+        let rec_ty_name = if cpp { rec.name.clone() } else { ty.clone() };
+        let rec_ty = format!("const {rec_ty_name} *v");
+        let out_ty = format!("{rec_ty_name} *out");
+        let acc = "v->";
+        let oacc = "out->";
+        let out_decl = out_ty;
+        let _ = writeln!(
+            s,
+            "static inline size_t {p}_encode_{}({rec_ty}, uint8_t *dst) {{",
+            rec.name
+        );
+        let _ = writeln!(s, "    memset(dst, 0, {}u);", sl.sample_max);
+        for field in &rec.fields {
+            if canon::variable_parts_with(&field.ty, &entry.schema.records).is_none() {
+                fixed_write(
+                    s,
+                    p,
+                    entry,
+                    field,
+                    layout_header_offset(&sl, &field.name),
+                    acc,
+                );
+            }
+        }
+        let _ = writeln!(s, "    {{ size_t cursor = {}u;", sl.header_end);
+        for v in &vars {
+            variable_write(s, p, v, acc);
+        }
+        let _ = writeln!(s, "    return cursor; }}");
+        let _ = writeln!(s, "}}");
+        let _ = writeln!(
+            s,
+            "static inline size_t {p}_decode_{}({out_decl}, const uint8_t *src, size_t len) {{",
+            rec.name
+        );
+        let _ = writeln!(s, "    if (len < {}u) {{ return 0u; }}", sl.header_end);
+        for field in &rec.fields {
+            if canon::variable_parts_with(&field.ty, &entry.schema.records).is_none() {
+                fixed_read(
+                    s,
+                    p,
+                    entry,
+                    field,
+                    layout_header_offset(&sl, &field.name),
+                    oacc,
+                );
+            }
+        }
+        let _ = writeln!(s, "    {{ size_t cursor = {}u;", sl.header_end);
+        for v in &vars {
+            variable_read(s, p, v, oacc);
+        }
+        let _ = writeln!(s, "    if (cursor > len) {{ return 0u; }}");
+        let _ = writeln!(s, "    return cursor; }}");
+        let _ = writeln!(s, "}}");
+    }
+}
+
 /// Emits the encode write for one fixed field. `acc` is the value accessor
-/// (`v->` for C, `v.` for C++). REQ: REQ-TOOL-042.
-fn fixed_write(s: &mut String, p: &str, field: &crate::parser::Field, off: u64, acc: &str) {
+/// (`v->` for C, `v.` for C++). REQ: REQ-TOOL-042, REQ-TOOL-085, REQ-TOOL-086.
+#[allow(clippy::too_many_lines)]
+fn fixed_write(s: &mut String, p: &str, entry: &TopicEntry, field: &Field, off: u64, acc: &str) {
     match &field.ty {
         Type::Prim(prim) => {
             let _ = writeln!(
@@ -366,13 +541,37 @@ fn fixed_write(s: &mut String, p: &str, field: &crate::parser::Field, off: u64, 
                 field.name
             );
         }
+        Type::Record { name } => {
+            let _ = writeln!(
+                s,
+                "    if ({p}_encode_{name}(&{acc}{}, dst + {off}u) == 0u) {{ return 0u; }}",
+                field.name
+            );
+        }
+        Type::RecordFixedArray { record, n } => {
+            let max = record_layout(entry, record).sample_max;
+            let _ = writeln!(
+                s,
+                "    {{ size_t i; for (i = 0u; i < {n}u; i++) {{ if ({p}_encode_{record}(&{acc}{}[i], dst + {off}u + i * {max}u) == 0u) {{ return 0u; }} }} }}",
+                field.name
+            );
+        }
+        Type::StringFixedArray { elem_max, n } => {
+            let stride = canon::string_slot_stride(*elem_max).unwrap_or(0);
+            let _ = writeln!(
+                s,
+                "    {{ size_t i; for (i = 0u; i < {n}u; i++) {{ size_t sl = (size_t){acc}{}_len[i]; if (sl > {elem_max}u || !{p}_utf8_valid((const uint8_t *){acc}{}[i], sl)) {{ return 0u; }} {p}_put_u32(dst + {off}u + i * {stride}u, (uint32_t)sl); memcpy(dst + {off}u + i * {stride}u + 4u, {acc}{}[i], sl); }} }}",
+                field.name, field.name, field.name
+            );
+        }
         _ => {}
     }
 }
 
 /// Emits the decode read for one fixed field. `oacc` is the output accessor
-/// (`out->` for C, `out.` for C++). REQ: REQ-TOOL-042.
-fn fixed_read(s: &mut String, p: &str, field: &crate::parser::Field, off: u64, oacc: &str) {
+/// (`out->` for C, `out.` for C++). REQ: REQ-TOOL-042, REQ-TOOL-085, REQ-TOOL-086.
+#[allow(clippy::too_many_lines)]
+fn fixed_read(s: &mut String, p: &str, entry: &TopicEntry, field: &Field, off: u64, oacc: &str) {
     match &field.ty {
         Type::Prim(prim) => {
             let _ = writeln!(
@@ -410,6 +609,30 @@ fn fixed_read(s: &mut String, p: &str, field: &crate::parser::Field, off: u64, o
                 );
             }
         }
+        Type::Record { name } => {
+            let max = record_layout(entry, name).sample_max;
+            let _ = writeln!(
+                s,
+                "    if ({p}_decode_{name}(&{oacc}{}, src + {off}u, {max}u) == 0u) {{ return 0u; }}",
+                field.name
+            );
+        }
+        Type::RecordFixedArray { record, n } => {
+            let max = record_layout(entry, record).sample_max;
+            let _ = writeln!(
+                s,
+                "    {{ size_t i; for (i = 0u; i < {n}u; i++) {{ if ({p}_decode_{record}(&{oacc}{}[i], src + {off}u + i * {max}u, {max}u) == 0u) {{ return 0u; }} }} }}",
+                field.name
+            );
+        }
+        Type::StringFixedArray { elem_max, n } => {
+            let stride = canon::string_slot_stride(*elem_max).unwrap_or(0);
+            let _ = writeln!(
+                s,
+                "    {{ size_t i; for (i = 0u; i < {n}u; i++) {{ uint32_t sl = {p}_get_u32(src + {off}u + i * {stride}u); if (sl > {elem_max}u || !{p}_utf8_valid(src + {off}u + i * {stride}u + 4u, (size_t)sl)) {{ return 0u; }} {oacc}{}_len[i] = sl; memcpy({oacc}{}[i], src + {off}u + i * {stride}u + 4u, (size_t)sl); }} }}",
+                field.name, field.name
+            );
+        }
         _ => {}
     }
 }
@@ -426,24 +649,26 @@ struct VarInfo {
     max: u64,
 }
 
-/// Collects the variable members of a topic in declaration order.
-/// REQ: REQ-TOOL-042.
-fn variables(entry: &TopicEntry) -> Vec<VarInfo> {
-    let names: Vec<&crate::parser::Field> = entry
-        .schema
-        .fields
+/// Collects the variable members of a field list in declaration order.
+/// REQ: REQ-TOOL-042, REQ-TOOL-086.
+fn variables_for(
+    fields: &[Field],
+    layout: &canon::StructLayout,
+    records: &[RecordDef],
+) -> Vec<VarInfo> {
+    let names: Vec<&Field> = fields
         .iter()
-        .filter(|f| canon::variable_parts(&f.ty).is_some())
+        .filter(|f| canon::variable_parts_with(&f.ty, records).is_some())
         .collect();
     let multi = names.len() > 1;
     let per: u64 = if multi { 8 } else { 4 };
     let nvar = u64::try_from(names.len()).unwrap_or(0);
-    let desc_base = entry.layout.header_end.saturating_sub(nvar * per);
+    let desc_base = layout.header_end.saturating_sub(nvar * per);
     names
         .iter()
         .enumerate()
         .filter_map(|(i, f)| {
-            let (esize, ealign, max) = canon::variable_parts(&f.ty)?;
+            let (esize, ealign, max) = canon::variable_parts_with(&f.ty, records)?;
             Some(VarInfo {
                 name: f.name.clone(),
                 ty: f.ty.clone(),
@@ -455,6 +680,12 @@ fn variables(entry: &TopicEntry) -> Vec<VarInfo> {
             })
         })
         .collect()
+}
+
+/// Collects the variable members of a topic in declaration order.
+/// REQ: REQ-TOOL-042.
+fn variables(entry: &TopicEntry) -> Vec<VarInfo> {
+    variables_for(&entry.schema.fields, &entry.layout, &entry.schema.records)
 }
 
 /// `"mut "` when variable members require a mutable cursor; empty otherwise.
@@ -517,6 +748,20 @@ fn variable_write(s: &mut String, p: &str, v: &VarInfo, acc: &str) {
                 prim_suffix(*elem),
                 v.esize,
                 v.name
+            );
+        }
+        Type::RecordBounded { record, .. } => {
+            let _ = writeln!(
+                s,
+                "        {{ size_t i; for (i = 0u; i < (size_t){acc}{}_len; i++) {{ if ({p}_encode_{record}(&{acc}{}[i], dst + off + i * {}u) == 0u) {{ return 0u; }} }} }}",
+                v.name, v.name, v.esize
+            );
+        }
+        Type::StringBoundedArray { elem_max, .. } => {
+            let _ = writeln!(
+                s,
+                "        {{ size_t i; for (i = 0u; i < (size_t){acc}{}_len; i++) {{ size_t sl = (size_t){acc}{}_elen[i]; if (sl > {elem_max}u || !{p}_utf8_valid((const uint8_t *){acc}{}[i], sl)) {{ return 0u; }} {p}_put_u32(dst + off + i * {}u, (uint32_t)sl); memcpy(dst + off + i * {}u + 4u, {acc}{}[i], sl); }} }}",
+                v.name, v.name, v.name, v.esize, v.esize, v.name
             );
         }
         _ => {}
@@ -592,6 +837,20 @@ fn variable_read(s: &mut String, p: &str, v: &VarInfo, oacc: &str) {
                 );
             }
         }
+        Type::RecordBounded { record, .. } => {
+            let _ = writeln!(
+                s,
+                "        {{ size_t i; for (i = 0u; i < (size_t)cnt; i++) {{ if ({p}_decode_{record}(&{oacc}{}[i], src + off + i * {}u, {}u) == 0u) {{ return 0u; }} }} }}",
+                v.name, v.esize, v.esize
+            );
+        }
+        Type::StringBoundedArray { elem_max, .. } => {
+            let _ = writeln!(
+                s,
+                "        {{ size_t i; for (i = 0u; i < (size_t)cnt; i++) {{ uint32_t sl = {p}_get_u32(src + off + i * {}u); if (sl > {elem_max}u || !{p}_utf8_valid(src + off + i * {}u + 4u, (size_t)sl)) {{ return 0u; }} {oacc}{}_elen[i] = sl; memcpy({oacc}{}[i], src + off + i * {}u + 4u, (size_t)sl); }} }}",
+                v.esize, v.esize, v.name, v.name, v.esize
+            );
+        }
         _ => {}
     }
     let _ = writeln!(s, "        cursor = off + (size_t)cnt * {}u;", v.esize);
@@ -618,6 +877,8 @@ fn topic_c(topic: &str, entry: &TopicEntry) -> String {
     s.push('\n');
     emit_helpers(&mut s, &p, &C_TYPES);
     s.push('\n');
+    emit_c_records(&mut s, &p, entry, false);
+    s.push('\n');
     emit_struct(&mut s, &p, entry);
     s.push('\n');
     let _ = writeln!(
@@ -627,8 +888,15 @@ fn topic_c(topic: &str, entry: &TopicEntry) -> String {
     let _ = writeln!(s, "    if (cap < {max}u) {{ return 0u; }}");
     let _ = writeln!(s, "    memset(dst, 0, {max}u);");
     for field in &entry.schema.fields {
-        if canon::variable_parts(&field.ty).is_none() {
-            fixed_write(&mut s, &p, field, header_offset(entry, &field.name), "v->");
+        if canon::variable_parts_with(&field.ty, &entry.schema.records).is_none() {
+            fixed_write(
+                &mut s,
+                &p,
+                entry,
+                field,
+                header_offset(entry, &field.name),
+                "v->",
+            );
         }
     }
     let _ = writeln!(s, "    {{ size_t cursor = {header_end}u;");
@@ -644,10 +912,11 @@ fn topic_c(topic: &str, entry: &TopicEntry) -> String {
     );
     let _ = writeln!(s, "    if (len < {header_end}u) {{ return 0u; }}");
     for field in &entry.schema.fields {
-        if canon::variable_parts(&field.ty).is_none() {
+        if canon::variable_parts_with(&field.ty, &entry.schema.records).is_none() {
             fixed_read(
                 &mut s,
                 &p,
+                entry,
                 field,
                 header_offset(entry, &field.name),
                 "out->",
@@ -817,6 +1086,25 @@ fn emit_struct_cpp(s: &mut String, ty: &str, entry: &TopicEntry) {
                     field.name
                 );
             }
+            Type::Record { name } => {
+                let _ = writeln!(s, "    {name} {} = {{}};", field.name);
+            }
+            Type::RecordFixedArray { record, n } => {
+                let _ = writeln!(s, "    std::array<{record}, {n}> {} = {{}};", field.name);
+            }
+            Type::RecordBounded { record, max } => {
+                let _ = writeln!(s, "    std::uint32_t {}_len = 0;", field.name);
+                let _ = writeln!(s, "    std::array<{record}, {max}> {} = {{}};", field.name);
+            }
+            Type::StringFixedArray { elem_max, n } => {
+                let _ = writeln!(s, "    std::uint32_t {}_len[{}] = {{}};", field.name, n);
+                let _ = writeln!(s, "    char {}[{}][{}] = {{}};", field.name, n, elem_max);
+            }
+            Type::StringBoundedArray { elem_max, max } => {
+                let _ = writeln!(s, "    std::uint32_t {}_len = 0;", field.name);
+                let _ = writeln!(s, "    std::uint32_t {}_elen[{}] = {{}};", field.name, max);
+                let _ = writeln!(s, "    char {}[{}][{}] = {{}};", field.name, max, elem_max);
+            }
         }
     }
     let _ = writeln!(s, "}};");
@@ -855,9 +1143,11 @@ fn topic_cpp(topic: &str, entry: &TopicEntry) -> String {
     s.push('\n');
     let _ = writeln!(s, "inline constexpr size_t SAMPLE_MAX = {max}u;");
     s.push('\n');
-    emit_struct_cpp(&mut s, &ty, entry);
-    s.push('\n');
     emit_helpers(&mut s, &p, &CPP_TYPES);
+    s.push('\n');
+    emit_c_records(&mut s, &p, entry, true);
+    s.push('\n');
+    emit_struct_cpp(&mut s, &ty, entry);
     s.push('\n');
     let _ = writeln!(
         s,
@@ -866,8 +1156,15 @@ fn topic_cpp(topic: &str, entry: &TopicEntry) -> String {
     let _ = writeln!(s, "    if (cap < {max}u) {{ return 0u; }}");
     let _ = writeln!(s, "    memset(dst, 0, {max}u);");
     for field in &entry.schema.fields {
-        if canon::variable_parts(&field.ty).is_none() {
-            fixed_write(&mut s, &p, field, header_offset(entry, &field.name), "v.");
+        if canon::variable_parts_with(&field.ty, &entry.schema.records).is_none() {
+            fixed_write(
+                &mut s,
+                &p,
+                entry,
+                field,
+                header_offset(entry, &field.name),
+                "v.",
+            );
         }
     }
     let _ = writeln!(s, "    {{ size_t cursor = {header_end}u;");
@@ -883,10 +1180,11 @@ fn topic_cpp(topic: &str, entry: &TopicEntry) -> String {
     );
     let _ = writeln!(s, "    if (len < {header_end}u) {{ return 0u; }}");
     for field in &entry.schema.fields {
-        if canon::variable_parts(&field.ty).is_none() {
+        if canon::variable_parts_with(&field.ty, &entry.schema.records).is_none() {
             fixed_read(
                 &mut s,
                 &p,
+                entry,
                 field,
                 header_offset(entry, &field.name),
                 "out->",
@@ -1078,8 +1376,9 @@ fn emit_helpers_rust(s: &mut String) {
     );
 }
 
-/// Emits the Rust encode write for one fixed field. REQ: REQ-TOOL-042.
-fn rust_fixed_write(s: &mut String, field: &crate::parser::Field, off: u64) {
+/// Emits the Rust encode write for one fixed field. REQ: REQ-TOOL-042,
+/// REQ-TOOL-085, REQ-TOOL-086.
+fn rust_fixed_write(s: &mut String, entry: &TopicEntry, field: &Field, off: u64) {
     match &field.ty {
         Type::Prim(prim) => {
             let _ = writeln!(
@@ -1101,12 +1400,50 @@ fn rust_fixed_write(s: &mut String, field: &crate::parser::Field, off: u64) {
                 field.name
             );
         }
+        Type::Record { name } => {
+            let max = record_layout(entry, name).sample_max;
+            let _ = writeln!(
+                s,
+                "    let _ = encode_{name}(&v.{}, &mut dst[{off}..{}])?;",
+                field.name,
+                off + max
+            );
+        }
+        Type::RecordFixedArray { record, n } => {
+            let max = record_layout(entry, record).sample_max;
+            let _ = writeln!(
+                s,
+                "    for i in 0..{n} {{ let _ = encode_{record}(&v.{}[i], &mut dst[{off} + i * {max}..{off} + (i + 1) * {max}])?; }}",
+                field.name
+            );
+        }
+        Type::StringFixedArray { elem_max, n } => {
+            let stride = canon::string_slot_stride(*elem_max).unwrap_or(0);
+            let _ = writeln!(s, "    for i in 0..{n} {{");
+            let _ = writeln!(s, "        let n = v.{}_len[i] as usize;", field.name);
+            let _ = writeln!(
+                s,
+                "        if n > {elem_max} || !utf8_valid(&v.{}[i][..n]) {{ return None; }}",
+                field.name
+            );
+            let _ = writeln!(
+                s,
+                "        put_u32(&mut dst[{off} + i * {stride}..], n as u32);"
+            );
+            let _ = writeln!(
+                s,
+                "        dst[{off} + i * {stride} + 4..][..n].copy_from_slice(&v.{}[i][..n]);",
+                field.name
+            );
+            let _ = writeln!(s, "    }}");
+        }
         _ => {}
     }
 }
 
-/// Emits the Rust decode read for one fixed field. REQ: REQ-TOOL-042.
-fn rust_fixed_read(s: &mut String, field: &crate::parser::Field, off: u64) {
+/// Emits the Rust decode read for one fixed field. REQ: REQ-TOOL-042,
+/// REQ-TOOL-085, REQ-TOOL-086.
+fn rust_fixed_read(s: &mut String, entry: &TopicEntry, field: &Field, off: u64) {
     match &field.ty {
         Type::Prim(prim) => {
             let _ = writeln!(
@@ -1143,6 +1480,44 @@ fn rust_fixed_read(s: &mut String, field: &crate::parser::Field, off: u64) {
                     field.name
                 );
             }
+        }
+        Type::Record { name } => {
+            let max = record_layout(entry, name).sample_max;
+            let _ = writeln!(
+                s,
+                "    out.{} = decode_{name}(&src[{off}..{}])?;",
+                field.name,
+                off + max
+            );
+        }
+        Type::RecordFixedArray { record, n } => {
+            let max = record_layout(entry, record).sample_max;
+            let _ = writeln!(
+                s,
+                "    for i in 0..{n} {{ out.{}[i] = decode_{record}(&src[{off} + i * {max}..{off} + (i + 1) * {max}])?; }}",
+                field.name
+            );
+        }
+        Type::StringFixedArray { elem_max, n } => {
+            let stride = canon::string_slot_stride(*elem_max).unwrap_or(0);
+            let _ = writeln!(s, "    for i in 0..{n} {{");
+            let _ = writeln!(
+                s,
+                "        let n = get_u32(&src[{off} + i * {stride}..]) as usize;"
+            );
+            let _ = writeln!(s, "        if n > {elem_max} {{ return None; }}");
+            let _ = writeln!(
+                s,
+                "        let bytes = &src[{off} + i * {stride} + 4..][..n];"
+            );
+            let _ = writeln!(s, "        if !utf8_valid(bytes) {{ return None; }}");
+            let _ = writeln!(s, "        out.{}_len[i] = n as u32;", field.name);
+            let _ = writeln!(
+                s,
+                "        out.{}[i][..n].copy_from_slice(bytes);",
+                field.name
+            );
+            let _ = writeln!(s, "    }}");
         }
         _ => {}
     }
@@ -1194,6 +1569,33 @@ fn rust_var_write(s: &mut String, v: &VarInfo) {
                 v.esize,
                 v.name
             );
+        }
+        Type::RecordBounded { record, .. } => {
+            let _ = writeln!(
+                s,
+                "        for i in 0..n {{ let _ = encode_{record}(&v.{}[i], &mut dst[off + i * {}..off + (i + 1) * {}])?; }}",
+                v.name, v.esize, v.esize
+            );
+        }
+        Type::StringBoundedArray { elem_max, .. } => {
+            let _ = writeln!(s, "        for i in 0..n {{");
+            let _ = writeln!(s, "            let sl = v.{}_elen[i] as usize;", v.name);
+            let _ = writeln!(
+                s,
+                "            if sl > {elem_max} || !utf8_valid(&v.{}[i][..sl]) {{ return None; }}",
+                v.name
+            );
+            let _ = writeln!(
+                s,
+                "            put_u32(&mut dst[off + i * {}..], sl as u32);",
+                v.esize
+            );
+            let _ = writeln!(
+                s,
+                "            dst[off + i * {} + 4..][..sl].copy_from_slice(&v.{}[i][..sl]);",
+                v.esize, v.name
+            );
+            let _ = writeln!(s, "        }}");
         }
         _ => {}
     }
@@ -1261,10 +1663,223 @@ fn rust_var_read(s: &mut String, v: &VarInfo) {
                 );
             }
         }
+        Type::RecordBounded { record, .. } => {
+            let _ = writeln!(
+                s,
+                "        for i in 0..cnt {{ out.{}[i] = decode_{record}(&src[off + i * {}..off + (i + 1) * {}])?; }}",
+                v.name, v.esize, v.esize
+            );
+            let _ = writeln!(s, "        out.{}_len = cnt as u32;", v.name);
+        }
+        Type::StringBoundedArray { elem_max, .. } => {
+            let _ = writeln!(s, "        for i in 0..cnt {{");
+            let _ = writeln!(
+                s,
+                "            let sl = get_u32(&src[off + i * {}..]) as usize;",
+                v.esize
+            );
+            let _ = writeln!(s, "            if sl > {elem_max} {{ return None; }}");
+            let _ = writeln!(
+                s,
+                "            let bytes = &src[off + i * {} + 4..][..sl];",
+                v.esize
+            );
+            let _ = writeln!(s, "            if !utf8_valid(bytes) {{ return None; }}");
+            let _ = writeln!(s, "            out.{}_elen[i] = sl as u32;", v.name);
+            let _ = writeln!(
+                s,
+                "            out.{}[i][..sl].copy_from_slice(bytes);",
+                v.name
+            );
+            let _ = writeln!(s, "        }}");
+            let _ = writeln!(s, "        out.{}_len = cnt as u32;", v.name);
+        }
         _ => {}
     }
     let _ = writeln!(s, "        cursor = off + cnt * {};", v.esize);
     let _ = writeln!(s, "    }}");
+}
+
+/// Emits one Rust struct field declaration for a schema field.
+/// REQ: REQ-TOOL-085, REQ-TOOL-086.
+fn rust_field_decl(s: &mut String, field: &Field) {
+    match &field.ty {
+        Type::Prim(prim) => {
+            let _ = writeln!(s, "    pub {}: {},", field.name, rust_type(*prim));
+        }
+        Type::Enum { .. } => {
+            let _ = writeln!(s, "    pub {}: u8,", field.name);
+        }
+        Type::FixedArray { elem, n } => {
+            let _ = writeln!(s, "    pub {}: [{}; {}],", field.name, rust_type(*elem), n);
+        }
+        Type::String { max } | Type::Bytes { max } => {
+            let _ = writeln!(s, "    pub {}_len: u32,", field.name);
+            let _ = writeln!(s, "    pub {}: [u8; {}],", field.name, max);
+        }
+        Type::Bounded { elem, max } => {
+            let _ = writeln!(s, "    pub {}_len: u32,", field.name);
+            let _ = writeln!(
+                s,
+                "    pub {}: [{}; {}],",
+                field.name,
+                rust_type(*elem),
+                max
+            );
+        }
+        Type::Record { name } => {
+            let _ = writeln!(s, "    pub {}: {name},", field.name);
+        }
+        Type::RecordFixedArray { record, n } => {
+            let _ = writeln!(s, "    pub {}: [{record}; {n}],", field.name);
+        }
+        Type::RecordBounded { record, max } => {
+            let _ = writeln!(s, "    pub {}_len: u32,", field.name);
+            let _ = writeln!(s, "    pub {}: [{record}; {max}],", field.name);
+        }
+        Type::StringFixedArray { elem_max, n } => {
+            let _ = writeln!(s, "    pub {}_len: [u32; {n}],", field.name);
+            let _ = writeln!(s, "    pub {}: [[u8; {elem_max}]; {n}],", field.name);
+        }
+        Type::StringBoundedArray { elem_max, max } => {
+            let _ = writeln!(s, "    pub {}_len: u32,", field.name);
+            let _ = writeln!(s, "    pub {}_elen: [u32; {max}],", field.name);
+            let _ = writeln!(s, "    pub {}: [[u8; {elem_max}]; {max}],", field.name);
+        }
+    }
+}
+
+/// Emits one Rust struct field initializer for a manual `Default` impl.
+/// REQ: REQ-TOOL-029, REQ-TOOL-085, REQ-TOOL-086.
+fn rust_field_default(s: &mut String, field: &Field) {
+    match &field.ty {
+        Type::Prim(prim) => {
+            let _ = writeln!(s, "            {}: {},", field.name, rust_zero(*prim));
+        }
+        Type::Enum { .. } => {
+            let _ = writeln!(s, "            {}: 0,", field.name);
+        }
+        Type::FixedArray { elem, n } => {
+            let _ = writeln!(
+                s,
+                "            {}: [{}; {}],",
+                field.name,
+                rust_zero(*elem),
+                n
+            );
+        }
+        Type::String { max } | Type::Bytes { max } => {
+            let _ = writeln!(s, "            {}_len: 0,", field.name);
+            let _ = writeln!(s, "            {}: [0; {}],", field.name, max);
+        }
+        Type::Bounded { elem, max } => {
+            let _ = writeln!(s, "            {}_len: 0,", field.name);
+            let _ = writeln!(
+                s,
+                "            {}: [{}; {}],",
+                field.name,
+                rust_zero(*elem),
+                max
+            );
+        }
+        Type::Record { name } => {
+            let _ = writeln!(s, "            {}: {name}::default(),", field.name);
+        }
+        Type::RecordFixedArray { record, n } => {
+            let _ = writeln!(
+                s,
+                "            {}: core::array::from_fn(|_| {record}::default()),",
+                field.name
+            );
+            let _ = writeln!(s, "            // {n} elements");
+        }
+        Type::RecordBounded { record, max } => {
+            let _ = writeln!(s, "            {}_len: 0,", field.name);
+            let _ = writeln!(
+                s,
+                "            {}: core::array::from_fn(|_| {record}::default()),",
+                field.name
+            );
+            let _ = writeln!(s, "            // {max} elements");
+        }
+        Type::StringFixedArray { elem_max, n } => {
+            let _ = writeln!(s, "            {}_len: [0; {n}],", field.name);
+            let _ = writeln!(s, "            {}: [[0u8; {elem_max}]; {n}],", field.name);
+        }
+        Type::StringBoundedArray { elem_max, max } => {
+            let _ = writeln!(s, "            {}_len: 0,", field.name);
+            let _ = writeln!(s, "            {}_elen: [0; {max}],", field.name);
+            let _ = writeln!(s, "            {}: [[0u8; {elem_max}]; {max}],", field.name);
+        }
+    }
+}
+
+/// Emits Rust record structs and their encode/decode helpers, in declaration
+/// order (a record only references records declared above it).
+/// REQ: REQ-TOOL-085, REQ-TOOL-086.
+fn emit_rust_records(s: &mut String, entry: &TopicEntry) {
+    for rec in &entry.schema.records {
+        let _ = writeln!(s, "#[derive(Clone, Debug, PartialEq)]");
+        let _ = writeln!(s, "pub struct {} {{", rec.name);
+        for field in &rec.fields {
+            rust_field_decl(s, field);
+        }
+        let _ = writeln!(s, "}}");
+        let _ = writeln!(s, "impl Default for {} {{", rec.name);
+        let _ = writeln!(s, "    fn default() -> Self {{");
+        let _ = writeln!(s, "        Self {{");
+        for field in &rec.fields {
+            rust_field_default(s, field);
+        }
+        let _ = writeln!(s, "        }}");
+        let _ = writeln!(s, "    }}");
+        let _ = writeln!(s, "}}");
+        let sl = record_layout(entry, &rec.name);
+        let vars = variables_for(&rec.fields, &sl, &entry.schema.records);
+        let _ = writeln!(
+            s,
+            "fn encode_{}(v: &{}, dst: &mut [u8]) -> Option<usize> {{",
+            rec.name, rec.name
+        );
+        let _ = writeln!(s, "    if dst.len() < {} {{ return None; }}", sl.sample_max);
+        let _ = writeln!(
+            s,
+            "    for b in dst[..{}].iter_mut() {{ *b = 0; }}",
+            sl.sample_max
+        );
+        for field in &rec.fields {
+            if canon::variable_parts_with(&field.ty, &entry.schema.records).is_none() {
+                rust_fixed_write(s, entry, field, layout_header_offset(&sl, &field.name));
+            }
+        }
+        let _ = writeln!(s, "    let {}cursor = {};", mut_kw(&vars), sl.header_end);
+        for v in &vars {
+            rust_var_write(s, v);
+        }
+        let _ = writeln!(s, "    Some(cursor)");
+        let _ = writeln!(s, "}}");
+        let _ = writeln!(
+            s,
+            "fn decode_{}(src: &[u8]) -> Option<{}> {{",
+            rec.name, rec.name
+        );
+        let _ = writeln!(s, "    if src.len() < {} {{ return None; }}", sl.header_end);
+        let _ = writeln!(s, "    let len = src.len();");
+        let _ = writeln!(s, "    let mut out = {}::default();", rec.name);
+        for field in &rec.fields {
+            if canon::variable_parts_with(&field.ty, &entry.schema.records).is_none() {
+                rust_fixed_read(s, entry, field, layout_header_offset(&sl, &field.name));
+            }
+        }
+        let _ = writeln!(s, "    let {}cursor = {};", mut_kw(&vars), sl.header_end);
+        for v in &vars {
+            rust_var_read(s, v);
+        }
+        let _ = writeln!(s, "    if cursor > len {{ return None; }}");
+        let _ = writeln!(s, "    Some(out)");
+        let _ = writeln!(s, "}}");
+        s.push('\n');
+    }
 }
 
 /// Renders a per-topic Rust module: safe types plus the canonical two-region
@@ -1279,39 +1894,16 @@ fn topic_rust(topic: &str, entry: &TopicEntry) -> String {
     let _ = writeln!(s, "//! @generated by drm codegen; do not edit.");
     let _ = writeln!(s, "//! topic: {topic}");
     s.push('\n');
-    let _ = writeln!(s, "#![allow(dead_code)]");
+    let _ = writeln!(s, "#![allow(dead_code, non_snake_case)]");
     s.push('\n');
     let _ = writeln!(s, "pub const SAMPLE_MAX: usize = {max};");
     let _ = writeln!(s, "const HEADER_END: usize = {header_end};");
     s.push('\n');
+    emit_rust_records(&mut s, entry);
     let _ = writeln!(s, "#[derive(Clone, Debug, PartialEq)]");
     let _ = writeln!(s, "pub struct {ty} {{");
     for field in &entry.schema.fields {
-        match &field.ty {
-            Type::Prim(prim) => {
-                let _ = writeln!(s, "    pub {}: {},", field.name, rust_type(*prim));
-            }
-            Type::Enum { .. } => {
-                let _ = writeln!(s, "    pub {}: u8,", field.name);
-            }
-            Type::FixedArray { elem, n } => {
-                let _ = writeln!(s, "    pub {}: [{}; {}],", field.name, rust_type(*elem), n);
-            }
-            Type::String { max } | Type::Bytes { max } => {
-                let _ = writeln!(s, "    pub {}_len: u32,", field.name);
-                let _ = writeln!(s, "    pub {}: [u8; {}],", field.name, max);
-            }
-            Type::Bounded { elem, max } => {
-                let _ = writeln!(s, "    pub {}_len: u32,", field.name);
-                let _ = writeln!(
-                    s,
-                    "    pub {}: [{}; {}],",
-                    field.name,
-                    rust_type(*elem),
-                    max
-                );
-            }
-        }
+        rust_field_decl(&mut s, field);
     }
     let _ = writeln!(s, "}}");
     // `Default` is written out, never derived: `std` implements it only for
@@ -1322,37 +1914,7 @@ fn topic_rust(topic: &str, entry: &TopicEntry) -> String {
     let _ = writeln!(s, "    fn default() -> Self {{");
     let _ = writeln!(s, "        Self {{");
     for field in &entry.schema.fields {
-        match &field.ty {
-            Type::Prim(prim) => {
-                let _ = writeln!(s, "            {}: {},", field.name, rust_zero(*prim));
-            }
-            Type::Enum { .. } => {
-                let _ = writeln!(s, "            {}: 0,", field.name);
-            }
-            Type::FixedArray { elem, n } => {
-                let _ = writeln!(
-                    s,
-                    "            {}: [{}; {}],",
-                    field.name,
-                    rust_zero(*elem),
-                    n
-                );
-            }
-            Type::String { max } | Type::Bytes { max } => {
-                let _ = writeln!(s, "            {}_len: 0,", field.name);
-                let _ = writeln!(s, "            {}: [0; {}],", field.name, max);
-            }
-            Type::Bounded { elem, max } => {
-                let _ = writeln!(s, "            {}_len: 0,", field.name);
-                let _ = writeln!(
-                    s,
-                    "            {}: [{}; {}],",
-                    field.name,
-                    rust_zero(*elem),
-                    max
-                );
-            }
-        }
+        rust_field_default(&mut s, field);
     }
     let _ = writeln!(s, "        }}");
     let _ = writeln!(s, "    }}");
@@ -1367,8 +1929,8 @@ fn topic_rust(topic: &str, entry: &TopicEntry) -> String {
     let _ = writeln!(s, "    if dst.len() < SAMPLE_MAX {{ return None; }}");
     let _ = writeln!(s, "    for b in dst[..SAMPLE_MAX].iter_mut() {{ *b = 0; }}");
     for field in &entry.schema.fields {
-        if canon::variable_parts(&field.ty).is_none() {
-            rust_fixed_write(&mut s, field, header_offset(entry, &field.name));
+        if canon::variable_parts_with(&field.ty, &entry.schema.records).is_none() {
+            rust_fixed_write(&mut s, entry, field, header_offset(entry, &field.name));
         }
     }
     let _ = writeln!(s, "    let {}cursor = HEADER_END;", mut_kw(&vars));
@@ -1383,8 +1945,8 @@ fn topic_rust(topic: &str, entry: &TopicEntry) -> String {
     let _ = writeln!(s, "    let len = src.len();");
     let _ = writeln!(s, "    let mut out = {ty}::default();");
     for field in &entry.schema.fields {
-        if canon::variable_parts(&field.ty).is_none() {
-            rust_fixed_read(&mut s, field, header_offset(entry, &field.name));
+        if canon::variable_parts_with(&field.ty, &entry.schema.records).is_none() {
+            rust_fixed_read(&mut s, entry, field, header_offset(entry, &field.name));
         }
     }
     let _ = writeln!(s, "    let {}cursor = HEADER_END;", mut_kw(&vars));
@@ -1470,30 +2032,45 @@ const fn py_fmt(p: Prim) -> &'static str {
     }
 }
 
-/// Python type annotation for a schema field. REQ: REQ-TOOL-042.
-const fn py_annot(ty: &Type) -> &'static str {
+/// Python type annotation for a schema field. REQ: REQ-TOOL-042, REQ-TOOL-085.
+fn py_annot(ty: &Type) -> String {
     match ty {
-        Type::Prim(Prim::F32 | Prim::F64) => "float",
-        Type::Prim(_) | Type::Enum { .. } => "int",
-        Type::String { .. } => "str",
-        Type::Bytes { .. } => "bytes",
-        Type::FixedArray { .. } | Type::Bounded { .. } => "list",
+        Type::Prim(Prim::F32 | Prim::F64) => "float".to_string(),
+        Type::Prim(_) | Type::Enum { .. } => "int".to_string(),
+        Type::String { .. } => "str".to_string(),
+        Type::Bytes { .. } => "bytes".to_string(),
+        Type::Record { name } => format!("\"{name}\""),
+        Type::FixedArray { .. }
+        | Type::Bounded { .. }
+        | Type::RecordFixedArray { .. }
+        | Type::RecordBounded { .. }
+        | Type::StringFixedArray { .. }
+        | Type::StringBoundedArray { .. } => "list".to_string(),
     }
 }
 
-/// Python default value expression for a schema field. REQ: REQ-TOOL-042.
-const fn py_default(ty: &Type) -> &'static str {
+/// Python default value expression for a schema field. REQ: REQ-TOOL-042,
+/// REQ-TOOL-085.
+fn py_default(ty: &Type) -> String {
     match ty {
-        Type::Prim(Prim::F32 | Prim::F64) => "0.0",
-        Type::Prim(_) | Type::Enum { .. } => "0",
-        Type::String { .. } => "\"\"",
-        Type::Bytes { .. } => "b\"\"",
-        Type::FixedArray { .. } | Type::Bounded { .. } => "field(default_factory=list)",
+        Type::Prim(Prim::F32 | Prim::F64) => "0.0".to_string(),
+        Type::Prim(_) | Type::Enum { .. } => "0".to_string(),
+        Type::String { .. } => "\"\"".to_string(),
+        Type::Bytes { .. } => "b\"\"".to_string(),
+        Type::Record { name } => format!("field(default_factory={name})"),
+        Type::FixedArray { .. }
+        | Type::Bounded { .. }
+        | Type::RecordFixedArray { .. }
+        | Type::RecordBounded { .. }
+        | Type::StringFixedArray { .. }
+        | Type::StringBoundedArray { .. } => "field(default_factory=list)".to_string(),
     }
 }
 
-/// Emits the Python encode write for one fixed field. REQ: REQ-TOOL-042.
-fn py_fixed_write(s: &mut String, field: &crate::parser::Field, off: u64) {
+/// Emits the Python encode write for one fixed field. REQ: REQ-TOOL-042,
+/// REQ-TOOL-085, REQ-TOOL-086.
+#[allow(clippy::too_many_lines)]
+fn py_fixed_write(s: &mut String, entry: &TopicEntry, field: &Field, off: u64) {
     match &field.ty {
         Type::Prim(prim) => {
             let _ = writeln!(
@@ -1512,6 +2089,12 @@ fn py_fixed_write(s: &mut String, field: &crate::parser::Field, off: u64) {
         }
         Type::FixedArray { elem, n } => {
             let es = canon::prim_layout(*elem).size;
+            let _ = writeln!(s, "    if len(v.{}) != {n}:", field.name);
+            let _ = writeln!(
+                s,
+                "        raise ValueError(\"fixed array length: {}\")",
+                field.name
+            );
             let _ = writeln!(s, "    for _i in range({n}):");
             let _ = writeln!(
                 s,
@@ -1520,12 +2103,63 @@ fn py_fixed_write(s: &mut String, field: &crate::parser::Field, off: u64) {
                 field.name
             );
         }
+        Type::Record { name } => {
+            let max = record_layout(entry, name).sample_max;
+            let _ = writeln!(
+                s,
+                "    buf[{off}:{}] = _encode_{name}(v.{})",
+                off + max,
+                field.name
+            );
+        }
+        Type::RecordFixedArray { record, n } => {
+            let max = record_layout(entry, record).sample_max;
+            let _ = writeln!(s, "    if len(v.{}) != {n}:", field.name);
+            let _ = writeln!(
+                s,
+                "        raise ValueError(\"fixed array length: {}\")",
+                field.name
+            );
+            let _ = writeln!(s, "    for _i in range({n}):");
+            let _ = writeln!(
+                s,
+                "        buf[{off} + _i * {max}:{off} + (_i + 1) * {max}] = _encode_{record}(v.{}[_i])",
+                field.name
+            );
+        }
+        Type::StringFixedArray { elem_max, n } => {
+            let stride = canon::string_slot_stride(*elem_max).unwrap_or(0);
+            let _ = writeln!(s, "    if len(v.{}) != {n}:", field.name);
+            let _ = writeln!(
+                s,
+                "        raise ValueError(\"fixed array length: {}\")",
+                field.name
+            );
+            let _ = writeln!(s, "    for _i in range({n}):");
+            let _ = writeln!(s, "        _b = v.{}[_i].encode(\"utf-8\")", field.name);
+            let _ = writeln!(s, "        if len(_b) > {elem_max}:");
+            let _ = writeln!(
+                s,
+                "            raise ValueError(\"string too long: {}\")",
+                field.name
+            );
+            let _ = writeln!(
+                s,
+                "        struct.pack_into(\"<I\", buf, {off} + _i * {stride}, len(_b))"
+            );
+            let _ = writeln!(
+                s,
+                "        buf[{off} + _i * {stride} + 4:{off} + _i * {stride} + 4 + len(_b)] = _b"
+            );
+        }
         _ => {}
     }
 }
 
-/// Emits the Python decode read for one fixed field. REQ: REQ-TOOL-042.
-fn py_fixed_read(s: &mut String, field: &crate::parser::Field, off: u64) {
+/// Emits the Python decode read for one fixed field. REQ: REQ-TOOL-042,
+/// REQ-TOOL-085, REQ-TOOL-086.
+#[allow(clippy::too_many_lines)]
+fn py_fixed_read(s: &mut String, entry: &TopicEntry, field: &Field, off: u64) {
     match &field.ty {
         Type::Prim(prim) => {
             let _ = writeln!(
@@ -1562,11 +2196,49 @@ fn py_fixed_read(s: &mut String, field: &crate::parser::Field, off: u64) {
                 );
             }
         }
+        Type::Record { name } => {
+            let max = record_layout(entry, name).sample_max;
+            let _ = writeln!(
+                s,
+                "    out.{} = _decode_{name}(bytes(data[{off}:{}]))",
+                field.name,
+                off + max
+            );
+        }
+        Type::RecordFixedArray { record, n } => {
+            let max = record_layout(entry, record).sample_max;
+            let _ = writeln!(
+                s,
+                "    out.{} = [_decode_{record}(bytes(data[{off} + _i * {max}:{off} + (_i + 1) * {max}])) for _i in range({n})]",
+                field.name
+            );
+        }
+        Type::StringFixedArray { elem_max, n } => {
+            let stride = canon::string_slot_stride(*elem_max).unwrap_or(0);
+            let _ = writeln!(s, "    out.{} = []", field.name);
+            let _ = writeln!(s, "    for _i in range({n}):");
+            let _ = writeln!(
+                s,
+                "        _sl = struct.unpack_from(\"<I\", data, {off} + _i * {stride})[0]"
+            );
+            let _ = writeln!(s, "        if _sl > {elem_max}:");
+            let _ = writeln!(
+                s,
+                "            raise ValueError(\"string too long: {}\")",
+                field.name
+            );
+            let _ = writeln!(
+                s,
+                "        out.{}.append(bytes(data[{off} + _i * {stride} + 4:{off} + _i * {stride} + 4 + _sl]).decode(\"utf-8\", \"strict\"))",
+                field.name
+            );
+        }
         _ => {}
     }
 }
 
 /// Emits the Python variable-member encode block. REQ: REQ-TOOL-042.
+#[allow(clippy::too_many_lines)]
 fn py_var_write(s: &mut String, v: &VarInfo) {
     match &v.ty {
         Type::String { .. } => {
@@ -1587,7 +2259,7 @@ fn py_var_write(s: &mut String, v: &VarInfo) {
                 v.name
             );
         }
-        Type::Bounded { .. } => {
+        Type::Bounded { .. } | Type::RecordBounded { .. } | Type::StringBoundedArray { .. } => {
             let _ = writeln!(s, "    if len(v.{}) > {}:", v.name, v.max);
             let _ = writeln!(
                 s,
@@ -1635,6 +2307,61 @@ fn py_var_write(s: &mut String, v: &VarInfo) {
                 py_fmt(*elem),
                 v.esize,
                 v.name
+            );
+            let _ = writeln!(s, "    cursor = _off + len(v.{}) * {}", v.name, v.esize);
+        }
+        Type::RecordBounded { record, .. } => {
+            let _ = writeln!(
+                s,
+                "    struct.pack_into(\"<I\", buf, {}, len(v.{}))",
+                v.desc_off, v.name
+            );
+            if v.multi {
+                let _ = writeln!(
+                    s,
+                    "    struct.pack_into(\"<I\", buf, {}, _off)",
+                    v.desc_off + 4
+                );
+            }
+            let _ = writeln!(s, "    for _i in range(len(v.{})):", v.name);
+            let _ = writeln!(
+                s,
+                "        buf[_off + _i * {es}:_off + (_i + 1) * {es}] = _encode_{record}(v.{}[_i])",
+                v.name,
+                es = v.esize
+            );
+            let _ = writeln!(s, "    cursor = _off + len(v.{}) * {}", v.name, v.esize);
+        }
+        Type::StringBoundedArray { elem_max, .. } => {
+            let _ = writeln!(
+                s,
+                "    struct.pack_into(\"<I\", buf, {}, len(v.{}))",
+                v.desc_off, v.name
+            );
+            if v.multi {
+                let _ = writeln!(
+                    s,
+                    "    struct.pack_into(\"<I\", buf, {}, _off)",
+                    v.desc_off + 4
+                );
+            }
+            let _ = writeln!(s, "    for _i in range(len(v.{})):", v.name);
+            let _ = writeln!(s, "        _b = v.{}[_i].encode(\"utf-8\")", v.name);
+            let _ = writeln!(s, "        if len(_b) > {elem_max}:");
+            let _ = writeln!(
+                s,
+                "            raise ValueError(\"string too long: {}\")",
+                v.name
+            );
+            let _ = writeln!(
+                s,
+                "        struct.pack_into(\"<I\", buf, _off + _i * {}, len(_b))",
+                v.esize
+            );
+            let _ = writeln!(
+                s,
+                "        buf[_off + _i * {} + 4:_off + _i * {} + 4 + len(_b)] = _b",
+                v.esize, v.esize
             );
             let _ = writeln!(s, "    cursor = _off + len(v.{}) * {}", v.name, v.esize);
         }
@@ -1703,9 +2430,98 @@ fn py_var_read(s: &mut String, v: &VarInfo) {
                 let _ = writeln!(s, "            raise ValueError(\"bool field {}\")", v.name);
             }
         }
+        Type::RecordBounded { record, .. } => {
+            let _ = writeln!(
+                s,
+                "    out.{} = [_decode_{record}(bytes(data[_off + _i * {es}:_off + (_i + 1) * {es}])) for _i in range(_cnt)]",
+                v.name,
+                es = v.esize
+            );
+        }
+        Type::StringBoundedArray { elem_max, .. } => {
+            let _ = writeln!(s, "    out.{} = []", v.name);
+            let _ = writeln!(s, "    for _i in range(_cnt):");
+            let _ = writeln!(
+                s,
+                "        _sl = struct.unpack_from(\"<I\", data, _off + _i * {})[0]",
+                v.esize
+            );
+            let _ = writeln!(s, "        if _sl > {elem_max}:");
+            let _ = writeln!(
+                s,
+                "            raise ValueError(\"string too long: {}\")",
+                v.name
+            );
+            let _ = writeln!(
+                s,
+                "        out.{}.append(bytes(data[_off + _i * {} + 4:_off + _i * {} + 4 + _sl]).decode(\"utf-8\", \"strict\"))",
+                v.name, v.esize, v.esize
+            );
+        }
         _ => {}
     }
     let _ = writeln!(s, "    cursor = _off + _cnt * {}", v.esize);
+}
+
+/// Emits Python record dataclasses and their encode/decode helpers, in
+/// declaration order. REQ: REQ-TOOL-085, REQ-TOOL-086.
+fn emit_py_records(s: &mut String, entry: &TopicEntry) {
+    for rec in &entry.schema.records {
+        let _ = writeln!(s, "@dataclass");
+        let _ = writeln!(s, "class {}:", rec.name);
+        if rec.fields.is_empty() {
+            let _ = writeln!(s, "    pass");
+        }
+        for field in &rec.fields {
+            let _ = writeln!(
+                s,
+                "    {}: {} = {}",
+                field.name,
+                py_annot(&field.ty),
+                py_default(&field.ty)
+            );
+        }
+        s.push('\n');
+        let sl = record_layout(entry, &rec.name);
+        let vars = variables_for(&rec.fields, &sl, &entry.schema.records);
+        let _ = writeln!(s, "def _encode_{}(v: \"{}\") -> bytes:", rec.name, rec.name);
+        let _ = writeln!(s, "    buf = bytearray({})", sl.sample_max);
+        for field in &rec.fields {
+            if canon::variable_parts_with(&field.ty, &entry.schema.records).is_none() {
+                py_fixed_write(s, entry, field, layout_header_offset(&sl, &field.name));
+            }
+        }
+        let _ = writeln!(s, "    cursor = {}", sl.header_end);
+        for v in &vars {
+            py_var_write(s, v);
+        }
+        let _ = writeln!(s, "    return bytes(buf)");
+        s.push('\n');
+        let _ = writeln!(
+            s,
+            "def _decode_{}(data: bytes) -> \"{}\":",
+            rec.name, rec.name
+        );
+        let _ = writeln!(s, "    if len(data) < {}:", sl.header_end);
+        let _ = writeln!(
+            s,
+            "        raise ValueError(\"record shorter than header\")"
+        );
+        let _ = writeln!(s, "    out = {}()", rec.name);
+        for field in &rec.fields {
+            if canon::variable_parts_with(&field.ty, &entry.schema.records).is_none() {
+                py_fixed_read(s, entry, field, layout_header_offset(&sl, &field.name));
+            }
+        }
+        let _ = writeln!(s, "    cursor = {}", sl.header_end);
+        for v in &vars {
+            py_var_read(s, v);
+        }
+        let _ = writeln!(s, "    if cursor > len(data):");
+        let _ = writeln!(s, "        raise ValueError(\"record overflow\")");
+        let _ = writeln!(s, "    return out");
+        s.push('\n');
+    }
 }
 
 /// Renders a per-topic Python module: dataclass plus the canonical two-region
@@ -1731,6 +2547,7 @@ fn topic_python(topic: &str, entry: &TopicEntry) -> String {
     let _ = writeln!(s, "def _align_up(x: int, a: int) -> int:");
     let _ = writeln!(s, "    return (x + (a - 1)) & ~(a - 1)");
     s.push('\n');
+    emit_py_records(&mut s, entry);
     let _ = writeln!(s, "@dataclass");
     let _ = writeln!(s, "class {ty}:");
     if entry.schema.fields.is_empty() {
@@ -1749,8 +2566,8 @@ fn topic_python(topic: &str, entry: &TopicEntry) -> String {
     let _ = writeln!(s, "def encode(v: \"{ty}\") -> bytes:");
     let _ = writeln!(s, "    buf = bytearray(SAMPLE_MAX)");
     for field in &entry.schema.fields {
-        if canon::variable_parts(&field.ty).is_none() {
-            py_fixed_write(&mut s, field, header_offset(entry, &field.name));
+        if canon::variable_parts_with(&field.ty, &entry.schema.records).is_none() {
+            py_fixed_write(&mut s, entry, field, header_offset(entry, &field.name));
         }
     }
     let _ = writeln!(s, "    cursor = HEADER_END");
@@ -1767,8 +2584,8 @@ fn topic_python(topic: &str, entry: &TopicEntry) -> String {
     );
     let _ = writeln!(s, "    out = {ty}()");
     for field in &entry.schema.fields {
-        if canon::variable_parts(&field.ty).is_none() {
-            py_fixed_read(&mut s, field, header_offset(entry, &field.name));
+        if canon::variable_parts_with(&field.ty, &entry.schema.records).is_none() {
+            py_fixed_read(&mut s, entry, field, header_offset(entry, &field.name));
         }
     }
     let _ = writeln!(s, "    cursor = HEADER_END");

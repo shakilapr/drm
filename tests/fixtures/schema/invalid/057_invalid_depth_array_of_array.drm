@@ -1,2 +1,2 @@
 # reason: array-depth-exceeded
-m: string[4][2]
+m: f32[2][3]

@@ -11,10 +11,9 @@ Verdict up front: **renaming topics and patching each ROS codebase is necessary
 but not sufficient.** Four of the blockers are in DRM's own model, and one of
 them cannot be fixed by renaming at any cost.
 
-Status after the fix round: 5 of 10 closed (1, 5, 7, 8, 9, 10 — six, counting the
-pool default). Still open and genuinely structural: **2** (record types, 28.5 %
-of messages inexpressible as typed topics), **3** (no services/actions in the
-C ABI), **4** (static per-topic bound), **6** (federated `/tf` vs single-writer).
+Status after the fix round: 8 of 10 closed (1, 2, 4, 5, 7, 8, 9, 10). Still open
+and genuinely structural: **3** (no services/actions in the C ABI), **6**
+(federated `/tf` vs single-writer and Spatial not in the ABI).
 Those are not renaming problems and not bugs — they are missing capability. They are listed in
 [Part 1](#part-1--blockers-in-drm-not-in-the-renaming) below; the mechanical
 renaming work is [Part 2](#part-2--what-renaming-does-fix).
@@ -26,7 +25,7 @@ renaming work is [Part 2](#part-2--what-renaming-does-fix).
 | # | Issue | Where | Renaming fixes it? |
 |---|---|---|---|
 | 1 | Topic paths cannot match: DRM requires `package/stem` lowercase, always 2 segments; ROS allows `/a/b/c` and uppercase | DRM schema + discovery | **Fixed** — depth and case now allowed, case collision refused |
-| 2 | No record type, no array-of-record, no array-of-strings | DRM schema grammar | **No** — 28.5 % of messages are inexpressible as *typed* topics at any bound (transport still works via opaque bytes) |
+| 2 | No record type, no array-of-record, no array-of-strings | DRM schema grammar | **Fixed** — records (`record X { ... }`), record arrays (`X[N]`/`X[<=N]`), and string arrays (`string[M][N]`/`string[M][<=N]`) are first-class bounded types with canonical layouts and generated codecs |
 | 3 | No services or actions in the C ABI (279 + 41 unreachable) | DRM C ABI | **No** — missing capability, untouched |
 | 4 | Payload bound is static and per-topic; ROS messages are unbounded | DRM model vs ROS | **No** — needs a bound chosen per topic, and the bound is a real memory cost |
 | 5 | QoS: a RELIABLE subscriber silently receives nothing from a BEST_EFFORT publisher, which is the default for every sensor driver | bridge default | **Fixed** — subscriptions default BEST_EFFORT |

@@ -26,7 +26,8 @@ use inline braces. Topic paths are lowercase ASCII (`[a-z0-9_]+` segments joined
 Linux (case-sensitive) and Windows (case-insensitive) filesystems resolve the same identity.
 
 ```ebnf
-file := topic-attr* field* EOF
+file := record-decl* topic-attr* field* EOF
+record-decl := 'record' ident '{' NEWLINE field* '}' NEWLINE
 topic-attr := '@' attr-name ':' attr-value NEWLINE
 attr-name := 'history' | 'pool_size' | 'overflow' | 'encoding'
 attr-value := 'latest' | int | 'overwrite' | 'reject' | encoding-spec
@@ -34,9 +35,14 @@ encoding-spec := '{' 'type' ':' prim ',' 'scale' ':' number '}'
 field := ident ':' type annotations? NEWLINE
 type := prim
  | 'string' '[' int ']'
+ | 'string' '[' int ']' '[' int ']'       ; fixed array of bounded strings
+ | 'string' '[' int ']' '[' '<=' int ']'  ; bounded array of bounded strings
  | 'bytes' '[' '<=' int ']'
  | prim '[' int ']' ; fixed array of prim (depth ≤ 1)
  | prim '[' '<=' int ']' ; bounded variable array of prim (depth ≤ 1)
+ | ident ; named record (declared above)
+ | ident '[' int ']' ; fixed array of records
+ | ident '[' '<=' int ']' ; bounded variable array of records
  | 'enum' '{' variant (',' variant)* '}'
 variant := ident
 ident := [a-zA-Z_][a-zA-Z0-9_]*
@@ -48,7 +54,10 @@ annot-value := number | annot-token | '[' number ',' number ']' | '"' [^"]* '"'
 annot-token := [^,}]+ ; bare token, e.g. unit `m/s`
 ```
 
-Restrictions (rejected with dedicated diagnostics): unbounded `string`/`bytes`/arrays on the data plane; nesting depth > 1; enum > 256 variants; unknown/duplicate `@` attributes; attributes after the first field; empty enum; `scale <= 0`. Two further restrictions are enforced in their owning layer, not the parser: topic-path lowercase ASCII (workspace-model builder — the parser never sees the path) and `@encoding` only on constrained-bus topics (verify-engine — transport applicability is a route property).
+Record declarations precede topic fields and may reference only records declared
+before them (no forward references, so no cycles).
+
+Restrictions (rejected with dedicated diagnostics): unbounded `string`/`bytes`/arrays on the data plane; prim-array nesting depth > 1 (`array-depth-exceeded`); a bounded string may take one array level; records may be scalar or one array level; record names unique (`duplicate-record`), declared before use (undeclared name ⇒ `unknown-type`), non-empty (`record-empty`); enum > 256 variants; unknown/duplicate `@` attributes; attributes after the first field; empty enum; `scale <= 0`. Two further restrictions are enforced in their owning layer, not the parser: topic-path lowercase ASCII (workspace-model builder — the parser never sees the path) and `@encoding` only on constrained-bus topics (verify-engine — transport applicability is a route property).
 
 ## Data Structures
 
@@ -69,7 +78,8 @@ pub enum Tok {
 
 pub struct TokSpanned { pub tok: Tok, pub span: Span }
 
-pub struct TopicFile { pub attrs: Vec<Attribute>, pub fields: Vec<Field> } // no path, no transport knowledge
+pub struct RecordDef { pub name: String, pub fields: Vec<Field>, pub span: Span }
+pub struct TopicFile { pub attrs: Vec<Attribute>, pub records: Vec<RecordDef>, pub fields: Vec<Field> } // no path, no transport knowledge
 
 pub struct Attribute { pub key: AttrKey, pub value: AttrValue, pub span: Span }
 pub enum AttrKey { History, PoolSize, Overflow, Encoding } // @-prefixed in source
@@ -87,6 +97,11 @@ pub enum Type {
  FixedArray { elem: Prim, n: u32 }, // T[N]
  Bounded { elem: Prim, max: u32 }, // T[<=N]
  Enum { variants: Vec<String> },
+ Record { name: String }, // named record (declared above)
+ RecordFixedArray { record: String, n: u32 }, // Rec[N]
+ RecordBounded { record: String, max: u32 }, // Rec[<=N]
+ StringFixedArray { elem_max: u32, n: u32 }, // string[M][N]
+ StringBoundedArray { elem_max: u32, max: u32 }, // string[M][<=N]
 }
 pub enum Prim { F32, F64, I8, I16, I32, I64, U8, U16, U32, U64, Bool } // 11 incl. f64
 ```
@@ -104,7 +119,8 @@ pub enum Prim { F32, F64, I8, I16, I32, I64, U8, U16, U32, U64, Bool } // 11 inc
 unknown-attribute · duplicate-attribute · attribute-after-field · reserved-field-name ·
 duplicate-field · duplicate-enum-variant · enum-too-large · enum-empty · array-depth-exceeded ·
 size-overflow · name-invalid · missing-colon · unterminated-enum · trailing-garbage · empty-file ·
-invalid-utf8 · annotation-malformed · encoding-invalid`
+invalid-utf8 · annotation-malformed · encoding-invalid · duplicate-record · record-empty ·
+unterminated-record`
 
 (`name-invalid` is emitted by the workspace-model builder for path defects — closed vocabulary is shared toolchain-wide.)
 

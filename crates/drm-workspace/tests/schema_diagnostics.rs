@@ -21,10 +21,10 @@ use drm_workspace::parser::{Reason, parse_text};
 fn one_defect_reports_one_reason() {
     // `(source, expected reason)` — each is a single, isolated defect.
     let cases: &[(&str, &str)] = &[
-        // A message-typed field: DRM has no record type.
+        // A message-typed field with no declared record.
         ("t: Transform[<=16]\n", "unknown-type"),
-        // Array of strings: arrays exist only over prims, depth <= 1.
-        ("names: string[64][<=32]\n", "array-depth-exceeded"),
+        // Three-level array: string arrays take one array level only.
+        ("names: string[64][<=32][2]\n", "array-depth-exceeded"),
         // Unbounded string on the data plane.
         ("name: string\n", "unbounded-string"),
         // Unbounded array on the data plane.

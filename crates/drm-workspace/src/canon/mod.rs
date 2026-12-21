@@ -4,7 +4,7 @@
 //! Self-contained: drm-workspace never depends on drm-core (codebase.md 2.2 R3).
 //! REQ: REQ-TOOL-042, REQ-TOOL-041.
 
-use crate::parser::{Field, Prim, Type};
+use crate::parser::{Field, Prim, RecordDef, Type};
 use drm_types::Status;
 
 pub mod layout_json;
@@ -98,14 +98,25 @@ pub const fn prim_layout(p: Prim) -> TypeLayout {
 /// # Errors
 /// [`Status::InvalidConfig`] when fixed-array size multiplication overflows u64
 /// (checked arithmetic, I7; `N ≤ u32::MAX` and prim size ≤ 8 cannot overflow, so
-/// this branch is defensive).
+/// this branch is defensive), or a record reference is missing/overflows.
 pub fn layout(t: &Type) -> Result<TypeLayout, Status> {
+    layout_with(t, &[])
+}
+
+/// [`layout`] with the file's record declarations available for resolution.
+/// REQ: REQ-TOOL-085, REQ-TOOL-086.
+///
+/// # Errors
+/// As [`layout`].
+pub fn layout_with(t: &Type, records: &[RecordDef]) -> Result<TypeLayout, Status> {
     Ok(match t {
         Type::Prim(p) => prim_layout(*p),
         Type::Enum { .. } => TypeLayout { size: 1, align: 1 },
-        Type::String { .. } | Type::Bytes { .. } | Type::Bounded { .. } => {
-            TypeLayout { size: 4, align: 4 }
-        }
+        Type::String { .. }
+        | Type::Bytes { .. }
+        | Type::Bounded { .. }
+        | Type::RecordBounded { .. }
+        | Type::StringBoundedArray { .. } => TypeLayout { size: 4, align: 4 },
         Type::FixedArray { elem, n } => {
             let e = prim_layout(*elem);
             TypeLayout {
@@ -116,23 +127,93 @@ pub fn layout(t: &Type) -> Result<TypeLayout, Status> {
                 align: e.align,
             }
         }
+        Type::Record { name } => {
+            let sl = record_layout(records, name)?;
+            TypeLayout {
+                size: sl.sample_max,
+                align: sl.struct_align,
+            }
+        }
+        Type::RecordFixedArray { record, n } => {
+            let sl = record_layout(records, record)?;
+            TypeLayout {
+                size: sl
+                    .sample_max
+                    .checked_mul(u64::from(*n))
+                    .ok_or(Status::InvalidConfig)?,
+                align: sl.struct_align,
+            }
+        }
+        Type::StringFixedArray { elem_max, n } => TypeLayout {
+            size: string_slot_stride(*elem_max)?
+                .checked_mul(u64::from(*n))
+                .ok_or(Status::InvalidConfig)?,
+            align: 4,
+        },
     })
+}
+
+/// Byte stride of one string slot in a string array: `align_up(4 + M, 4)`.
+/// REQ: REQ-TOOL-086.
+///
+/// # Errors
+/// [`Status::InvalidConfig`] on arithmetic overflow.
+pub fn string_slot_stride(elem_max: u32) -> Result<u64, Status> {
+    align_up(
+        4_u64
+            .checked_add(u64::from(elem_max))
+            .ok_or(Status::InvalidConfig)?,
+        4,
+    )
+}
+
+/// Two-region layout of one named record, resolved from the file's declarations.
+/// REQ: REQ-TOOL-085.
+///
+/// # Errors
+/// [`Status::InvalidConfig`] when the record is not declared or its layout
+/// overflows.
+pub fn record_layout(records: &[RecordDef], name: &str) -> Result<StructLayout, Status> {
+    let rec = records
+        .iter()
+        .find(|r| r.name == name)
+        .ok_or(Status::InvalidConfig)?;
+    layout_struct_with(&rec.fields, records)
 }
 
 /// Tail-element geometry of a variable member: element size/alignment and the
 /// declared max count. `string[N]`/`bytes[<=N]` bodies are byte arrays
-/// (elem 1×1); `T[<=N]` bodies are prim arrays.
-/// REQ: REQ-TOOL-042, REQ-TOOL-040.
+/// (elem 1×1); `T[<=N]` bodies are prim arrays; record arrays use the record's
+/// fixed block size/alignment; string arrays use the string-slot stride.
+/// REQ: REQ-TOOL-042, REQ-TOOL-040, REQ-TOOL-086.
 #[must_use]
 pub fn variable_parts(t: &Type) -> Option<(u64, u32, u64)> {
-    match *t {
-        Type::String { max } | Type::Bytes { max } => Some((1, 1, u64::from(max))),
+    variable_parts_with(t, &[])
+}
+
+/// [`variable_parts`] with record declarations available.
+/// REQ: REQ-TOOL-085, REQ-TOOL-086.
+#[must_use]
+pub fn variable_parts_with(t: &Type, records: &[RecordDef]) -> Option<(u64, u32, u64)> {
+    variable_parts_res(t, records).ok().flatten()
+}
+
+fn variable_parts_res(t: &Type, records: &[RecordDef]) -> Result<Option<(u64, u32, u64)>, Status> {
+    Ok(match t {
+        Type::String { max } | Type::Bytes { max } => Some((1, 1, u64::from(*max))),
         Type::Bounded { elem, max } => {
-            let e = prim_layout(elem);
-            Some((e.size, e.align, u64::from(max)))
+            let e = prim_layout(*elem);
+            Some((e.size, e.align, u64::from(*max)))
+        }
+        Type::RecordBounded { record, max } => {
+            let sl = record_layout(records, record)?;
+            Some((sl.sample_max, sl.struct_align, u64::from(*max)))
+        }
+        Type::StringBoundedArray { elem_max, max } => {
+            Some((string_slot_stride(*elem_max)?, 4, u64::from(*max)))
         }
         _ => None,
-    }
+    })
 }
 
 /// Two-region struct layout (canon-codec §Functions `layout_struct`):
@@ -144,19 +225,26 @@ pub fn variable_parts(t: &Type) -> Option<(u64, u32, u64)> {
 /// [`Status::InvalidConfig`] on any overflow (I7) or canonical sample size
 /// exceeding the `u32::MAX` MVP cap.
 pub fn layout_struct(fields: &[Field]) -> Result<StructLayout, Status> {
+    layout_struct_with(fields, &[])
+}
+
+/// [`layout_struct`] with record declarations available for resolution.
+/// REQ: REQ-TOOL-085, REQ-TOOL-086.
+///
+/// # Errors
+/// [`Status::InvalidConfig`] on any overflow (I7), a missing/overflowing record,
+/// or a canonical sample size exceeding the `u32::MAX` MVP cap.
+pub fn layout_struct_with(fields: &[Field], records: &[RecordDef]) -> Result<StructLayout, Status> {
     let mut cursor = 0_u64;
     let mut struct_align = 1_u32;
     let mut members = Vec::new();
 
     // Region 1: fixed fields in declaration order, natural alignment.
     for f in fields {
-        if matches!(
-            &f.ty,
-            Type::String { .. } | Type::Bytes { .. } | Type::Bounded { .. }
-        ) {
+        if variable_parts_res(&f.ty, records)?.is_some() {
             continue;
         }
-        let l = layout(&f.ty)?;
+        let l = layout_with(&f.ty, records)?;
         let off = align_up(cursor, l.align)?;
         members.push(MemberLayout {
             name: f.name.clone(),
@@ -171,10 +259,12 @@ pub fn layout_struct(fields: &[Field]) -> Result<StructLayout, Status> {
 
     // Region 1: descriptor block (u32 count per variable member; u32 offset
     // each when > 1 variable member).
-    let variable: Vec<&Field> = fields
-        .iter()
-        .filter(|f| variable_parts(&f.ty).is_some())
-        .collect();
+    let mut variable: Vec<&Field> = Vec::new();
+    for f in fields {
+        if variable_parts_res(&f.ty, records)?.is_some() {
+            variable.push(f);
+        }
+    }
     if !variable.is_empty() {
         struct_align = struct_align.max(4);
         cursor = align_up(cursor, 4)?;
@@ -194,7 +284,7 @@ pub fn layout_struct(fields: &[Field]) -> Result<StructLayout, Status> {
 
     // Region 2: bodies in declaration order, element-aligned, contiguous.
     for f in &variable {
-        let Some((elem_size, elem_align, max)) = variable_parts(&f.ty) else {
+        let Some((elem_size, elem_align, max)) = variable_parts_res(&f.ty, records)? else {
             continue;
         };
         let off = align_up(cursor, elem_align)?;

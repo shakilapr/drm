@@ -32,8 +32,20 @@ Scope: canonical binary representation — primitive encode/decode over raw byte
 | `bytes[<=N]` | 4 (+4 offset) | 4 | **variable member**: `u32` length descriptor [+ `u32` offset]; body = ≤ N raw bytes in the tail |
 | `T[<=N]` | 4 (+4 offset) | 4 | **variable member**: `u32` count descriptor [+ `u32` offset]; body = count × aligned elements in the tail |
 | `enum{…}` | 1 | 1 | `u8` tag = declaration index; unknown tag ⇒ `InvalidData`; ≤ 256 variants (schema-parser `enum-too-large`) |
+| `Record` | `rec.sample_max` | `rec.struct_align` | fixed-capacity inline block using the record's own two-region layout (offsets relative to block start); unused block capacity is zero on encode |
+| `Rec[N]` | `N·rec.sample_max` | `rec.struct_align` | `N` contiguous record blocks, no inter-element padding |
+| `Rec[<=N]` | 4 (+4 offset) | 4 | **variable member**: `u32` count descriptor [+ `u32` offset]; body = count × record blocks (element size `rec.sample_max`, element align `rec.struct_align`) |
+| `string[M][N]` | `N·stride(M)` | 4 | fixed member: `N` string slots, `stride(M) = align_up(4 + M, 4)`; each slot = `u32` byte length + ≤ M UTF-8 bytes + zero padding to stride |
+| `string[M][<=N]` | 4 (+4 offset) | 4 | **variable member**: `u32` count descriptor [+ `u32` offset]; body = count × string slots of `stride(M)` bytes |
 
 The bounded-array data area must be element-aligned: the body offset is element-aligned (two-region layout below), so a `u64`/`f64` body never lands at a misaligned address.
+
+Named records compile to a fixed-capacity canonical block: `record.sample_max`
+and `record.struct_align` come from the same `layout_struct` recursion over the
+record's fields. A record may contain records declared above it; recursion is
+impossible by declaration order. A record block is self-contained — its internal
+descriptors and tail offsets are relative to the block start, and its size in an
+enclosing struct is always the full `sample_max` (fixed at activation).
 
 ### Fixed Header + Bounded Tail (variable members)
 

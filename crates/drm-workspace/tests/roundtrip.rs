@@ -121,6 +121,7 @@ fn arb_topic_file() -> impl Strategy<Value = TopicFile> {
         ),
     )
         .prop_map(|(attrs, raw_fields)| TopicFile {
+            records: Vec::new(),
             attrs,
             fields: raw_fields
                 .into_iter()

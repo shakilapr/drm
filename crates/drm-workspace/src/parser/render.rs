@@ -14,6 +14,15 @@ use super::{AnnotValue, AttrKey, AttrValue, TopicFile, Type};
 #[must_use]
 pub fn render_canonical(f: &TopicFile) -> String {
     let mut s = String::new();
+    for rec in &f.records {
+        s.push_str("record ");
+        s.push_str(&rec.name);
+        s.push_str(" {\n");
+        for field in &rec.fields {
+            render_field(&mut s, field);
+        }
+        s.push_str("}\n");
+    }
     for key in [
         AttrKey::History,
         AttrKey::PoolSize,
@@ -26,24 +35,30 @@ pub fn render_canonical(f: &TopicFile) -> String {
         }
     }
     for field in &f.fields {
-        s.push_str(&field.name);
-        s.push_str(": ");
-        render_type(&mut s, &field.ty);
-        if !field.annotations.is_empty() {
-            s.push_str(" {");
-            for (i, a) in field.annotations.iter().enumerate() {
-                if i > 0 {
-                    s.push_str(", ");
-                }
-                s.push_str(&a.key);
-                s.push_str(": ");
-                render_annot_value(&mut s, &a.value);
-            }
-            s.push('}');
-        }
-        s.push('\n');
+        render_field(&mut s, field);
     }
     s
+}
+
+/// Renders one field line (name, type, annotations).
+/// REQ: REQ-TOOL-054, REQ-TOOL-055.
+fn render_field(s: &mut String, field: &crate::parser::Field) {
+    s.push_str(&field.name);
+    s.push_str(": ");
+    render_type(s, &field.ty);
+    if !field.annotations.is_empty() {
+        s.push_str(" {");
+        for (i, a) in field.annotations.iter().enumerate() {
+            if i > 0 {
+                s.push_str(", ");
+            }
+            s.push_str(&a.key);
+            s.push_str(": ");
+            render_annot_value(s, &a.value);
+        }
+        s.push('}');
+    }
+    s.push('\n');
 }
 
 fn render_attr(s: &mut String, key: AttrKey, value: &AttrValue) {
@@ -105,6 +120,33 @@ fn render_type(s: &mut String, ty: &Type) {
                 s.push_str(v);
             }
             s.push_str(" }");
+        }
+        Type::Record { name } => s.push_str(name),
+        Type::RecordFixedArray { record, n } => {
+            s.push_str(record);
+            s.push('[');
+            s.push_str(&n.to_string());
+            s.push(']');
+        }
+        Type::RecordBounded { record, max } => {
+            s.push_str(record);
+            s.push_str("[<=");
+            s.push_str(&max.to_string());
+            s.push(']');
+        }
+        Type::StringFixedArray { elem_max, n } => {
+            s.push_str("string[");
+            s.push_str(&elem_max.to_string());
+            s.push_str("][");
+            s.push_str(&n.to_string());
+            s.push(']');
+        }
+        Type::StringBoundedArray { elem_max, max } => {
+            s.push_str("string[");
+            s.push_str(&elem_max.to_string());
+            s.push_str("][<=");
+            s.push_str(&max.to_string());
+            s.push(']');
         }
     }
 }

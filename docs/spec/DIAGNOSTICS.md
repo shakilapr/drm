@@ -39,5 +39,8 @@ Message format:
 | `invalid-utf8` | parser | source bytes not valid UTF-8, or stray U+FEFF |
 | `annotation-malformed` | lexer/parser | annotation entry does not match the grammar |
 | `encoding-invalid` | parser/validate | `@encoding` form malformed or `scale <= 0` |
+| `duplicate-record` | parser/validate | record name declared twice |
+| `record-empty` | validate | record declares zero fields |
+| `unterminated-record` | parser | record body never closed before end of file |
 | `reserved-field-name` | (later layer) | joins the set when its owner lands |
 | `name-invalid` | workspace-model builder | topic-path defects (parser never sees the path) |

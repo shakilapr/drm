@@ -439,6 +439,22 @@ DRM separates communication requirements from optional application validation:
   samples: f32[16]       # Fixed-size array
   readings: f32[<=16]    # Bounded variable array (up to 16 items)
   ```
+  Named records and bounded sequences of records or strings are also structural
+  bounds: a record is a fixed-shape nested struct, and every sequence carries a
+  compile-time maximum (storage is fixed at activation):
+  ```yaml
+  record Point {
+  x: f32
+  y: f32
+  z: f32
+  }
+  points: Point[<=1024]   # bounded sequence of records
+  names: string[64][<=32] # bounded sequence of strings (64 bytes each)
+  ```
+  Records are declared before use in the same `.drm` file; recursion is
+  impossible because a record may only reference records declared above it. A
+  record member occupies its own fixed-capacity canonical block, so the topic
+  still has one canonical layout and zero per-message allocation.
   Structural bounds are used for schema validation, wire encoding limits, network link feasibility analysis, and hard-real-time pool sizing. A declared upper bound does not mandate that a general-purpose workstation must eagerly reserve the entire maximum theoretical capacity at process startup. On an MCU or hard-real-time node, bounds translate into fixed pre-allocated memory; on general-purpose host workstations, memory pools are allocated and reused based on configured budgets and active demand up to the declared bound.
 - **Semantic Annotations**: Optional metadata used for documentation, developer tooling, and UI generation, written inline in braces:
   ```yaml

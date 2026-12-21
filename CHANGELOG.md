@@ -11,6 +11,14 @@ Sections are dated when tagged; dateless sections have not been tagged.
 
 ### Added
 
+- ROS 2 integration Phase 4 (native bounded composite types): `.drm` gains
+  named records (`record Name { ... }`), bounded arrays of records
+  (`Rec[N]`/`Rec[<=N]`), and bounded arrays of strings
+  (`string[M][N]`/`string[M][<=N]`). Records compile to fixed-capacity canonical
+  blocks with deterministic layout; C, C++, Rust, and Python codegen emit the
+  record types and codecs (`crates/drm-workspace/tests/composite_types.rs`).
+  `TFMessage`, `JointState`, `Path`, and `Marker` equivalents now compile as
+  native typed topics.
 - ROS 2 integration Phase 1 (deployment-to-runtime provisioning) closed: two
   separately built processes exchange 1,000 numbered samples using only the
   generated `deployment.json` — segment name, contract hashes, slot, capacity,

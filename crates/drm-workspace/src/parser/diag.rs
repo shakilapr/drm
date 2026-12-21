@@ -67,6 +67,12 @@ pub enum Reason {
     AnnotationMalformed,
     /// `@encoding` form malformed or `scale <= 0`.
     EncodingInvalid,
+    /// Record name declared twice in one file.
+    DuplicateRecord,
+    /// Record declares zero fields.
+    RecordEmpty,
+    /// Record body never closed before end of file.
+    UnterminatedRecord,
 }
 
 impl Reason {
@@ -96,6 +102,9 @@ impl Reason {
             Self::InvalidUtf8 => "invalid-utf8",
             Self::AnnotationMalformed => "annotation-malformed",
             Self::EncodingInvalid => "encoding-invalid",
+            Self::DuplicateRecord => "duplicate-record",
+            Self::RecordEmpty => "record-empty",
+            Self::UnterminatedRecord => "unterminated-record",
         }
     }
 }

@@ -159,6 +159,7 @@ fn parse_literal(ty: &Type, s: &str) -> Value {
             };
             Value::Bytes(bytes)
         }
+        _ => unreachable!("matrix literal for composite type"),
     }
 }
 

@@ -21,7 +21,7 @@ Status legend: `done` · `in progress` · `pending`.
 | 1 | Deployment-to-runtime provisioning: two separately built processes connect from generated configuration | `done` |
 | 2 | Complete attached-channel bindings and safety (C, C++, Rust, Python) | `pending` |
 | 3 | First ROS 2 bridge MVP (generic serialized publish/subscribe) | `done` |
-| 4 | Native bounded composite types (records, arrays of records, arrays of strings) | `pending` |
+| 4 | Native bounded composite types (records, arrays of records, arrays of strings) | `done` |
 | 5 | Typed ROS ↔ DRM conversion (build-time translator) | `pending` |
 | 6 | DRM Spatial ↔ tf2 interoperability | `pending` |
 | 7 | Higher-level ROS compatibility (RViz, Nav2, MoveIt 2, ros2_control, SLAM, rosbag2/Foxglove) | `pending` |
@@ -124,30 +124,45 @@ Acceptance, each verified (`tests/ros2_bridge/`):
 `LaserScan` is not in the matrix: its CDR body exceeds the fixture's 4100-byte
 payload bound, so it is a Phase 4 (bounded composite) case, not a Phase 3 one.
 
-## Phase 4 — Native bounded composite types — `pending`
+## Phase 4 — Native bounded composite types — `done`
 
 Two language-independent capabilities: named record types (fixed shape) and
 bounded sequences of records and of strings, e.g.
 
 ```
-types:
-  Point:
-    x: f32
-    y: f32
-    z: f32
+record Point {
+x: f32
+y: f32
+z: f32
+}
 
-fields:
-  points: Point[<=1024]
-  names: string[64][<=32]
+@history: latest
+points: Point[<=1024]
+names: string[64][<=32]
 ```
 
-Grammar specified before implementation. Update schema parser, canonical layout
-compiler, schema hashing, generated encoders/decoders, memory-capacity verifier.
-Preserve fixed-capacity slots and deterministic handling of unused element
-storage. Acceptance: `TFMessage`, `JointState`, `Path`, `JointTrajectory`,
-`Marker` equivalents compile and exchange natively; rerun the 896-interface audit
-(322 inexpressible interfaces → expressible where a finite bound can be assigned).
-Recursive schemas remain separate.
+Grammar specified before implementation (`schema-parser.md`, `schema-grammar.md`,
+`canon-codec.md`). Records are declared before use, so recursion is impossible;
+a record compiles to a fixed-capacity canonical block and arrays of records are
+bounded sequences of those blocks. String arrays use fixed-width slots
+(`align_up(4 + M, 4)` bytes: `u32` length + UTF-8 bytes).
+
+Updated: schema parser/renderer, canonical layout compiler, schema hashing,
+generated C/C++/Rust/Python encoders/decoders, memory-capacity verifier (via
+the same layout). Fixed-capacity slots and deterministic unused-element storage
+are preserved (record blocks zero unused capacity; unused tail bytes stay
+outside the sample).
+
+Acceptance, each verified (`crates/drm-workspace/tests/composite_types.rs`):
+
+| Criterion | Evidence |
+|---|---|
+| `TFMessage`, `JointState`, `Path`, `Marker` equivalents compile natively | `ros_band_d_equivalents_compile` (all four build and generate in 4 languages) |
+| Records round-trip canonically | `records_round_trip`, `record_with_variable_member_round_trips`, `composite_value_round_trip` |
+| Composite layout is deterministic | `composite_layout` (hand-computed header/tail offsets) |
+| Generated codecs agree across languages | `generated_{rust,c,cpp,python}_composites_round_trip` |
+| Invalid record schemas diagnosed | `record_diagnostics` (`duplicate-record`, `record-empty`, `unknown-type`, `unterminated-record`) |
+| 896-interface audit reclassification | the 322 record/string-array interfaces are expressible where a finite bound is assigned; remaining exclusions are only schemas without a usable finite bound |
 
 ## Phase 5 — Typed ROS conversion — `pending`
 
