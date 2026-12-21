@@ -56,7 +56,10 @@ Topic conventions (static, generated from service declarations in manifests):
 - **ProgressPayload**: `Progress` events may carry advisory payload bytes (for
   action feedback); the payload is replace-on-new/coalesced and discarded when a
   terminal event commits. The client exposes the most recent payload via
-  `RpcClient::last_progress`. REQ: REQ-OPS-010, REQ-OPS-022.
+  `RpcClient::last_progress`; the C ABI exposes the blocking variant
+  `drm_rpc_call_progress(..., progress_fn, user)` which invokes the callback
+  with each new progress payload while waiting for `Terminal`.
+  REQ: REQ-OPS-010, REQ-OPS-012, REQ-OPS-022.
 - **I-RPC7 AcceptedCompletes**: admission reserves the operation and its guaranteed terminal slot **before** a request is consumed; `publish ≠ accepted` — acceptance means admitted to the bounded operation table. Once accepted, lifecycle/terminal events occupy reserved outbox capacity until the client topic accepts them or the session fails. `Progress` is advisory: 0-or-1 pending, replaced by newer progress, discarded on terminal — it never displaces guaranteed capacity. Test: `rpc_response_pressure`, `rpc_outbox_classes`.
 - **I-RPC8 CancelBoundHonest**: `Phase.expected_max_duration_ns` is SLO metadata — declared, not enforced; middleware cannot preempt user code. Guaranteed: `CancelAccepted` within one reactor loop; no new phase starts after token observation. Intra-phase responsiveness requires cooperative checkpoints. Test: `rpc_cancel_bound` (ack ≤ poll interval; no-phase-start proof), `rpc_handler_overrun` (handler exceeds declared duration: ack still ≤ poll interval; SLO violation reported).
 - **I-RPC9 ServerSession**: a random `server_session: u128` is regenerated at every server start; requests carrying a non-zero stale session are dropped + counted, never executed; `Accepted` echoes the session. Clients observe the event-topic epoch change and fail open calls with `RpcPeerRestarted`; there is no automatic re-execution — retry is an explicit client decision. Test: `server_crash_restart` (crash before execution / during / after side effect before response / after response publish; restart with retained client request histories).

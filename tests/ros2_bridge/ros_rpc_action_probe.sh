@@ -54,6 +54,7 @@ class C(Node):
     def __init__(self):
         super().__init__('drm_fib_client')
         self.ac = ActionClient(self, Fibonacci, '/drm_fib')
+        self.feedback = []
 
 def main():
     rclpy.init()
@@ -63,7 +64,10 @@ def main():
         return 1
     goal = Fibonacci.Goal()
     goal.order = 5
-    fut = node.ac.send_goal_async(goal)
+    def feedback_cb(msg):
+        node.feedback.append(list(msg.feedback.sequence))
+
+    fut = node.ac.send_goal_async(goal, feedback_callback=feedback_cb)
     rclpy.spin_until_future_complete(node, fut, timeout_sec=5.0)
     if not fut.done() or not fut.result().accepted:
         print("NOT_ACCEPTED", flush=True)
@@ -75,8 +79,8 @@ def main():
         print("NO_RESULT", flush=True)
         return 1
     seq = list(rfut.result().result.sequence)
-    print("RESULT", seq, flush=True)
-    return 0 if seq == [42] else 1
+    print("RESULT", seq, "FEEDBACK", node.feedback, flush=True)
+    return 0 if seq == [42] and [7] in node.feedback else 1
 
 sys.exit(main())
 EOF

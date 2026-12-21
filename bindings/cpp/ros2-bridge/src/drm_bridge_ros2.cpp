@@ -903,6 +903,10 @@ struct RosActionChannel {
     const rosidl_message_type_support_t *send_goal_response_ts = nullptr;
     const rosidl_message_type_support_t *get_result_request_ts = nullptr;
     const rosidl_message_type_support_t *get_result_response_ts = nullptr;
+    const rosidl_message_type_support_t *feedback_ts = nullptr;
+    const rosidl_typesupport_introspection_cpp::MessageMembers *feedback_message_members =
+        nullptr;
+    uint8_t goal_uuid[16] = {};
     const rosidl_typesupport_introspection_cpp::MessageMembers *send_goal_request_members =
         nullptr;
     const rosidl_typesupport_introspection_cpp::MessageMembers *send_goal_response_members =
@@ -962,6 +966,9 @@ struct RosActionChannel {
             get_result_response_ts = ts_by_symbol(
                 cpp_lib, "rosidl_typesupport_cpp__get_message_type_support_handle__" + prefix +
                              "_GetResult_Response");
+            feedback_ts = ts_by_symbol(
+                cpp_lib, "rosidl_typesupport_cpp__get_message_type_support_handle__" + prefix +
+                             "_Feedback");
             send_goal_request_members = members_of(ts_by_symbol(
                 intro_lib, "rosidl_typesupport_introspection_cpp__get_message_type_support_handle__" +
                                prefix + "_SendGoal_Request"));
@@ -974,6 +981,9 @@ struct RosActionChannel {
             get_result_response_members = members_of(ts_by_symbol(
                 intro_lib, "rosidl_typesupport_introspection_cpp__get_message_type_support_handle__" +
                                prefix + "_GetResult_Response"));
+            feedback_message_members = members_of(ts_by_symbol(
+                intro_lib, "rosidl_typesupport_introspection_cpp__get_message_type_support_handle__" +
+                               prefix + "_FeedbackMessage"));
             node_owner = node;
             node_handle = node->get_node_base_interface()->get_rcl_node_handle();
             rcl_action_server_options_t opts = rcl_action_server_get_default_options();
@@ -993,7 +1003,8 @@ struct RosActionChannel {
             return false;
         }
         return action_ts != nullptr && send_goal_request_members != nullptr &&
-               send_goal_response_members != nullptr && get_result_response_members != nullptr;
+               send_goal_response_members != nullptr && get_result_response_members != nullptr &&
+               feedback_ts != nullptr && feedback_message_members != nullptr;
     }
 
     void fini() {
@@ -1002,6 +1013,36 @@ struct RosActionChannel {
             (void)rc;
             server_inited = false;
         }
+    }
+
+    void publish_feedback(const uint8_t *payload, size_t len) {
+        if (feedback_message_members == nullptr || feedback_ts == nullptr || len == 0)
+            return;
+        void *fb = ::operator new(feedback_message_members->size_of_);
+        feedback_message_members->init_function(fb,
+                                                rosidl_runtime_cpp::MessageInitialization::ALL);
+        for (uint32_t i = 0; i < feedback_message_members->member_count_; ++i) {
+            const auto &m = feedback_message_members->members_[i];
+            if (std::strcmp(m.name_, "goal_id") == 0) {
+                std::memcpy(static_cast<uint8_t *>(fb) + m.offset_, goal_uuid, 16);
+            } else if (std::strcmp(m.name_, "feedback") == 0) {
+                rmw_serialized_message_t rsm = rmw_get_zero_initialized_serialized_message();
+                rsm.buffer = const_cast<uint8_t *>(payload);
+                rsm.buffer_length = len;
+                rsm.buffer_capacity = len;
+                const rmw_ret_t dr =
+                    rmw_deserialize(&rsm, feedback_ts, static_cast<uint8_t *>(fb) + m.offset_);
+                (void)dr;
+            }
+        }
+        const rcl_ret_t rc = rcl_action_publish_feedback(&server, fb);
+        (void)rc;
+        feedback_message_members->fini_function(fb);
+        ::operator delete(fb);
+    }
+
+    static void progress_callback(void *user, const uint8_t *payload, size_t len) {
+        static_cast<RosActionChannel *>(user)->publish_feedback(payload, len);
     }
 
     drm_status step(uint64_t now_ns) {
@@ -1017,6 +1058,7 @@ struct RosActionChannel {
             // Accept goal in the action server (uuid is the first 16-byte field).
             rcl_action_goal_info_t info = rcl_action_get_zero_initialized_goal_info();
             std::memcpy(info.goal_id.uuid, greq, 16);
+            std::memcpy(goal_uuid, greq, 16);
             rcl_action_goal_handle_t *gh = rcl_action_accept_new_goal(&server, &info);
             // Serialize nested Goal message (second member) to CDR.
             const auto *goal_member =
@@ -1029,9 +1071,9 @@ struct RosActionChannel {
             if (rmw_serialize(goal_ptr, goal_ts, &gsm) == RMW_RET_OK) {
                 std::vector<uint8_t> resp(static_cast<size_t>(cfg[2].sample_max));
                 size_t out_len = 0;
-                call_status = drm_rpc_call(client, nullptr, gsm.buffer, gsm.buffer_length,
-                                           resp.data(), resp.size(), &out_len, timeout_ms * 1000000ULL,
-                                           now_ns, 200000);
+                call_status = drm_rpc_call_progress(
+                    client, nullptr, gsm.buffer, gsm.buffer_length, resp.data(), resp.size(),
+                    &out_len, timeout_ms * 1000000ULL, now_ns, 200000, progress_callback, this);
                 if (call_status == DRM_OK) {
                     result_cdr.assign(resp.begin(),
                                       resp.begin() + static_cast<long>(out_len));

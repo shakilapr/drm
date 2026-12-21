@@ -108,7 +108,9 @@ Chosen: **Option A**.
   `rclcpp_action::GenericClient`) and ROS → DRM (`ros_rpc_action_probe.sh`,
   `rcl_action_server_t` + DRM RPC action server). DRM action progress payloads
   carry action state bytes.
-- Open: action feedback and cancel forwarding in both directions.
+- DRM action progress payloads now forward to ROS action feedback on the
+  ROS→DRM path via `drm_rpc_call_progress` (`ros_rpc_action_probe.sh`).
+- Open: DRM→ROS action feedback and cancel forwarding in both directions.
 
 ## Confirmation
 

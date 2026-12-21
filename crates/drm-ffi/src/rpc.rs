@@ -74,6 +74,11 @@ pub type drm_rpc_handler_fn = Option<
     ) -> drm_status,
 >;
 
+/// C progress callback: advisory `Progress` payload bytes; valid only for the
+/// duration of the call. REQ: REQ-OPS-010, REQ-OPS-022.
+pub type drm_rpc_progress_fn =
+    Option<unsafe extern "C" fn(user: *mut c_void, payload: *const u8, len: usize)>;
+
 /// C action phase callback: advances the owned action state in place
 /// (`state_len` in/out, capacity `state_cap`), returns a `drm_status` code.
 /// REQ: REQ-OPS-010, REQ-OPS-011.
@@ -545,6 +550,89 @@ pub unsafe extern "C" fn drm_rpc_call(
         Ok(())
     };
     match boxed.client.call(request, cfg, &mut pump_server) {
+        Ok(bytes) => {
+            if bytes.len() > cap {
+                // SAFETY: caller contract — writable.
+                unsafe { ptr::write(out_len, bytes.len()) };
+                return Status::InvalidArg.code();
+            }
+            if !bytes.is_empty() {
+                // SAFETY: caller contract — cap >= bytes.len().
+                unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), resp, bytes.len()) };
+            }
+            // SAFETY: caller contract — writable.
+            unsafe { ptr::write(out_len, bytes.len()) };
+            Status::Ok.code()
+        }
+        Err(e) => rpc_status(&e).code(),
+    }
+}
+
+/// Blocking RPC call that additionally invokes `progress` for each advisory
+/// `Progress` payload observed while waiting for `Terminal`. `progress` is
+/// null-or-valid; null discards progress. Same status/capacity rules as
+/// `drm_rpc_call`. REQ: REQ-OPS-010, REQ-OPS-012, REQ-OPS-022.
+///
+/// # Safety
+/// Pointers are valid; `progress` is null or a valid callback.
+#[must_use]
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn drm_rpc_call_progress(
+    handle: *mut drm_rpc_client,
+    server: *mut drm_rpc_server,
+    req: *const u8,
+    req_len: usize,
+    resp: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+    timeout_ns: u64,
+    now_ns: u64,
+    max_iterations: u32,
+    progress: drm_rpc_progress_fn,
+    progress_user: *mut c_void,
+) -> drm_status {
+    if handle.is_null()
+        || out_len.is_null()
+        || (req.is_null() && req_len != 0)
+        || (resp.is_null() && cap != 0)
+    {
+        return Status::InvalidArg.code();
+    }
+    // SAFETY: caller contract — writable.
+    unsafe { ptr::write(out_len, 0) };
+    // SAFETY: caller contract — readable for req_len.
+    let request: &[u8] = if req_len == 0 {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(req, req_len) }
+    };
+    // SAFETY: live handle.
+    let boxed = unsafe { &mut *handle.cast::<ClientBox>() };
+    let cfg = CallConfig {
+        timeout_ns: (timeout_ns != 0).then_some(timeout_ns),
+        now_ns,
+        max_iterations,
+    };
+    let mut pump_server = || -> Result<(), RpcError> {
+        if server.is_null() {
+            return Ok(());
+        }
+        // SAFETY: caller contract — live server handle when non-null.
+        let sb = unsafe { &mut *server.cast::<ServerBox>() };
+        let _ = advance_server(sb, now_ns)?;
+        Ok(())
+    };
+    let mut on_progress = |bytes: &[u8]| {
+        if let Some(cb) = progress {
+            // SAFETY: callback contract from caller; bytes live for the call.
+            unsafe { cb(progress_user, bytes.as_ptr(), bytes.len()) };
+        }
+    };
+    match boxed
+        .client
+        .call_with_progress(request, cfg, &mut pump_server, &mut on_progress)
+    {
         Ok(bytes) => {
             if bytes.len() > cap {
                 // SAFETY: caller contract — writable.

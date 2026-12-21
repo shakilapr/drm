@@ -354,6 +354,41 @@ impl<'a> RpcClient<'a> {
         self.take(cid).unwrap_or(Err(RpcError::Timeout))
     }
 
+    /// Synchronous `call` variant that invokes `on_progress` with each new
+    /// advisory `Progress` payload observed while waiting for the terminal
+    /// result. Progress is coalesced; only the latest payload per pump step is
+    /// delivered. REQ: REQ-OPS-010, REQ-OPS-012, REQ-OPS-022.
+    ///
+    /// # Errors
+    /// As [`RpcClient::call`].
+    pub fn call_with_progress<F: FnMut(&[u8])>(
+        &mut self,
+        payload: &[u8],
+        cfg: CallConfig,
+        server_pump: &mut dyn FnMut() -> Result<(), RpcError>,
+        mut on_progress: F,
+    ) -> Result<Vec<u8>, RpcError> {
+        let cid = self.submit(payload, cfg.timeout_ns, cfg.now_ns)?;
+        let mut seen = self.progress_count;
+        for _ in 0..cfg.max_iterations {
+            server_pump()?;
+            self.pump(cfg.now_ns)?;
+            if self.progress_count != seen {
+                seen = self.progress_count;
+                on_progress(&self.last_progress);
+            }
+            if let Some(result) = self.take(cid) {
+                return result;
+            }
+        }
+        self.publish_cancel(cid);
+        if let Some(w) = self.find_waiter_mut(cid) {
+            w.result = Some(Err(RpcError::Timeout));
+            w.state = WaiterState::Done;
+        }
+        self.take(cid).unwrap_or(Err(RpcError::Timeout))
+    }
+
     /// Number of in-flight waiters.
     /// REQ: REQ-OPS-021.
     #[must_use]

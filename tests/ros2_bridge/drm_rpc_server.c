@@ -51,15 +51,17 @@ static drm_status handler(void *user, const uint8_t *req, size_t req_len, uint8_
 static drm_status action_handler(void *user, uint32_t phase, uint8_t *state, size_t *state_len,
                                  size_t cap, uint8_t cancel) {
     (void)user;
-    (void)phase;
     (void)cancel;
-    (void)state_len;
+    static const uint8_t feedback[] = {0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+                                       0x07, 0x00, 0x00, 0x00};
     static const uint8_t result[] = {0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
                                      0x2a, 0x00, 0x00, 0x00};
-    if (cap < sizeof result)
+    const uint8_t *bytes = phase == 0 ? feedback : result;
+    const size_t len = sizeof feedback;
+    if (cap < len)
         return DRM_ERR_INVALID_ARG;
-    memcpy(state, result, sizeof result);
-    *state_len = sizeof result;
+    memcpy(state, bytes, len);
+    *state_len = len;
     return DRM_OK;
 }
 
@@ -109,7 +111,7 @@ int main(int argc, char **argv) {
     }
     drm_rpc_server *server = NULL;
     drm_status st = action_mode
-                        ? drm_rpc_server_open_action(&cfg[0], &cfg[1], &cfg[2], client_id, 4, 1,
+                        ? drm_rpc_server_open_action(&cfg[0], &cfg[1], &cfg[2], client_id, 4, 2,
                                                      action_handler, NULL, &server)
                         : drm_rpc_server_open(&cfg[0], &cfg[1], &cfg[2], client_id, 4, handler,
                                               NULL, &server);

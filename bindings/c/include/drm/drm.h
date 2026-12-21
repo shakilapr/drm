@@ -254,6 +254,10 @@ typedef struct drm_rpc_topic_config {
 typedef drm_status (*drm_rpc_handler_fn)(void *user, const uint8_t *req, size_t req_len,
                                          uint8_t *resp, size_t resp_cap, size_t *out_len);
 
+/* Advisory Progress callback for `drm_rpc_call_progress`; payload bytes are
+ * valid only during the callback. */
+typedef void (*drm_rpc_progress_fn)(void *user, const uint8_t *payload, size_t len);
+
 /* Action phase callback: advances owned action state in place (`state_len`
  * in/out, capacity `state_cap`), returns a drm_status code. */
 typedef drm_status (*drm_rpc_action_phase_fn)(void *user, uint32_t phase_index, uint8_t *state,
@@ -271,6 +275,11 @@ drm_status drm_rpc_client_close(drm_rpc_client *handle);
 drm_status drm_rpc_call(drm_rpc_client *handle, drm_rpc_server *server, const uint8_t *req,
                         size_t req_len, uint8_t *resp, size_t cap, size_t *out_len,
                         uint64_t timeout_ns, uint64_t now_ns, uint32_t max_iterations);
+drm_status drm_rpc_call_progress(drm_rpc_client *handle, drm_rpc_server *server,
+                                 const uint8_t *req, size_t req_len, uint8_t *resp, size_t cap,
+                                 size_t *out_len, uint64_t timeout_ns, uint64_t now_ns,
+                                 uint32_t max_iterations, drm_rpc_progress_fn progress,
+                                 void *progress_user);
 drm_status drm_rpc_server_open(const drm_rpc_topic_config *request,
                                const drm_rpc_topic_config *cancel,
                                const drm_rpc_topic_config *event, uint32_t client_id,
