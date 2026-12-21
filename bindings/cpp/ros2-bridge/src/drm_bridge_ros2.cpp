@@ -22,6 +22,8 @@
 #include <rclcpp_action/generic_client.hpp>
 
 #include <rcl/service.h>
+#include <rcl_action/action_server.h>
+#include <rcl_action/types.h>
 #include <rmw/rmw.h>
 #include <rcutils/allocator.h>
 #include <rosidl_runtime_cpp/message_initialization.hpp>
@@ -876,6 +878,244 @@ struct ActionBridge {
     }
 };
 
+// Reverse action path: a ROS action server (rcl_action_server_t) forwards each
+// goal to a DRM action server through a DRM RPC client (drm_rpc_call).
+struct RosActionChannel {
+    std::string drm_request;
+    std::string drm_cancel;
+    std::string drm_event;
+    std::string ros_action;
+    std::string ros_type;
+    uint32_t client_id = 0;
+
+    std::string segment[3];
+    uint8_t schema[3][16] = {};
+    uint8_t layout[3][16] = {};
+    drm_rpc_topic_config cfg[3] = {};
+    drm_rpc_client *client = nullptr;
+
+    std::shared_ptr<rcpputils::SharedLibrary> cpp_lib;
+    std::shared_ptr<rcpputils::SharedLibrary> intro_lib;
+    const rosidl_action_type_support_t *action_ts = nullptr;
+    const rosidl_message_type_support_t *goal_ts = nullptr;
+    const rosidl_message_type_support_t *result_ts = nullptr;
+    const rosidl_message_type_support_t *send_goal_request_ts = nullptr;
+    const rosidl_message_type_support_t *send_goal_response_ts = nullptr;
+    const rosidl_message_type_support_t *get_result_request_ts = nullptr;
+    const rosidl_message_type_support_t *get_result_response_ts = nullptr;
+    const rosidl_typesupport_introspection_cpp::MessageMembers *send_goal_request_members =
+        nullptr;
+    const rosidl_typesupport_introspection_cpp::MessageMembers *send_goal_response_members =
+        nullptr;
+    const rosidl_typesupport_introspection_cpp::MessageMembers *get_result_request_members =
+        nullptr;
+    const rosidl_typesupport_introspection_cpp::MessageMembers *get_result_response_members =
+        nullptr;
+    rclcpp::Node::SharedPtr node_owner;
+    rcl_node_t *node_handle = nullptr;
+    rcl_action_server_t server = rcl_action_get_zero_initialized_server();
+    bool server_inited = false;
+    std::vector<uint8_t> result_cdr;
+    void *goal_handle = nullptr;
+    uint64_t timeout_ms = 2000;
+
+    static const rosidl_message_type_support_t *ts_by_symbol(
+        const std::shared_ptr<rcpputils::SharedLibrary> &lib, const std::string &symbol) {
+        using GetFn = const rosidl_message_type_support_t *(*)();
+        auto *fn = reinterpret_cast<GetFn>(lib->get_symbol(symbol));
+        return fn();
+    }
+
+    static const rosidl_typesupport_introspection_cpp::MessageMembers *members_of(const rosidl_message_type_support_t *ts) {
+        if (ts == nullptr)
+            return nullptr;
+        return static_cast<const rosidl_typesupport_introspection_cpp::MessageMembers *>(ts->data);
+    }
+
+    bool init(const rclcpp::Node::SharedPtr &node, const std::string &name,
+              const std::string &type) {
+        try {
+            const auto [pkg, middle, tname] = rclcpp::extract_type_identifier(type);
+            const std::string mod = middle.empty() ? "action" : middle;
+            const std::string prefix = pkg + "__" + mod + "__" + tname;
+            cpp_lib = rclcpp::get_typesupport_library(type, "rosidl_typesupport_cpp");
+            intro_lib = rclcpp::get_typesupport_library(type, "rosidl_typesupport_introspection_cpp");
+            using GetActionFn = const rosidl_action_type_support_t *(*)();
+            auto *get_action = reinterpret_cast<GetActionFn>(cpp_lib->get_symbol(
+                "rosidl_typesupport_cpp__get_action_type_support_handle__" + prefix));
+            action_ts = get_action();
+            goal_ts = ts_by_symbol(
+                cpp_lib, "rosidl_typesupport_cpp__get_message_type_support_handle__" + prefix +
+                             "_Goal");
+            result_ts = ts_by_symbol(
+                cpp_lib, "rosidl_typesupport_cpp__get_message_type_support_handle__" + prefix +
+                             "_Result");
+            send_goal_request_ts = ts_by_symbol(
+                cpp_lib, "rosidl_typesupport_cpp__get_message_type_support_handle__" + prefix +
+                             "_SendGoal_Request");
+            send_goal_response_ts = ts_by_symbol(
+                cpp_lib, "rosidl_typesupport_cpp__get_message_type_support_handle__" + prefix +
+                             "_SendGoal_Response");
+            get_result_request_ts = ts_by_symbol(
+                cpp_lib, "rosidl_typesupport_cpp__get_message_type_support_handle__" + prefix +
+                             "_GetResult_Request");
+            get_result_response_ts = ts_by_symbol(
+                cpp_lib, "rosidl_typesupport_cpp__get_message_type_support_handle__" + prefix +
+                             "_GetResult_Response");
+            send_goal_request_members = members_of(ts_by_symbol(
+                intro_lib, "rosidl_typesupport_introspection_cpp__get_message_type_support_handle__" +
+                               prefix + "_SendGoal_Request"));
+            send_goal_response_members = members_of(ts_by_symbol(
+                intro_lib, "rosidl_typesupport_introspection_cpp__get_message_type_support_handle__" +
+                               prefix + "_SendGoal_Response"));
+            get_result_request_members = members_of(ts_by_symbol(
+                intro_lib, "rosidl_typesupport_introspection_cpp__get_message_type_support_handle__" +
+                               prefix + "_GetResult_Request"));
+            get_result_response_members = members_of(ts_by_symbol(
+                intro_lib, "rosidl_typesupport_introspection_cpp__get_message_type_support_handle__" +
+                               prefix + "_GetResult_Response"));
+            node_owner = node;
+            node_handle = node->get_node_base_interface()->get_rcl_node_handle();
+            rcl_action_server_options_t opts = rcl_action_server_get_default_options();
+            const rcl_ret_t rc = rcl_action_server_init(
+                &server, node_handle, node->get_clock()->get_clock_handle(), action_ts,
+                name.c_str(), &opts);
+            if (rc != RCL_RET_OK) {
+                std::cerr << "bridge: rcl_action_server_init(" << name << ") -> " << rc << "\n";
+                return false;
+            }
+            server_inited = true;
+            rcl_action_goal_info_t gi = rcl_action_get_zero_initialized_goal_info();
+            (void)gi;
+        } catch (const std::exception &e) {
+            std::cerr << "bridge: ROS action " << name << " @ " << type << ": " << e.what()
+                      << "\n";
+            return false;
+        }
+        return action_ts != nullptr && send_goal_request_members != nullptr &&
+               send_goal_response_members != nullptr && get_result_response_members != nullptr;
+    }
+
+    void fini() {
+        if (server_inited && node_handle != nullptr) {
+            const rcl_ret_t rc = rcl_action_server_fini(&server, node_handle);
+            (void)rc;
+            server_inited = false;
+        }
+    }
+
+    drm_status step(uint64_t now_ns) {
+        bool progressed = false;
+        // Goal request: accept, forward to DRM, send accepted response.
+        void *greq = ::operator new(send_goal_request_members->size_of_);
+        send_goal_request_members->init_function(greq,
+                                                 rosidl_runtime_cpp::MessageInitialization::ALL);
+        rmw_request_id_t gheader{};
+        rcl_ret_t tr = rcl_action_take_goal_request(&server, &gheader, greq);
+        if (tr == RCL_RET_OK) {
+            progressed = true;
+            // Accept goal in the action server (uuid is the first 16-byte field).
+            rcl_action_goal_info_t info = rcl_action_get_zero_initialized_goal_info();
+            std::memcpy(info.goal_id.uuid, greq, 16);
+            rcl_action_goal_handle_t *gh = rcl_action_accept_new_goal(&server, &info);
+            // Serialize nested Goal message (second member) to CDR.
+            const auto *goal_member =
+                &send_goal_request_members->members_[send_goal_request_members->member_count_ - 1];
+            const void *goal_ptr = static_cast<const uint8_t *>(greq) + goal_member->offset_;
+            rcutils_allocator_t alloc = rcutils_get_default_allocator();
+            rmw_serialized_message_t gsm = rmw_get_zero_initialized_serialized_message();
+            rmw_serialized_message_init(&gsm, 0, &alloc);
+            drm_status call_status = DRM_ERR_INVALID_DATA;
+            if (rmw_serialize(goal_ptr, goal_ts, &gsm) == RMW_RET_OK) {
+                std::vector<uint8_t> resp(static_cast<size_t>(cfg[2].sample_max));
+                size_t out_len = 0;
+                call_status = drm_rpc_call(client, nullptr, gsm.buffer, gsm.buffer_length,
+                                           resp.data(), resp.size(), &out_len, timeout_ms * 1000000ULL,
+                                           now_ns, 200000);
+                if (call_status == DRM_OK) {
+                    result_cdr.assign(resp.begin(),
+                                      resp.begin() + static_cast<long>(out_len));
+                }
+            }
+            rmw_serialized_message_fini(&gsm);
+            send_goal_request_members->fini_function(greq);
+            ::operator delete(greq);
+            // Send goal response.
+            void *gresp = ::operator new(send_goal_response_members->size_of_);
+            send_goal_response_members->init_function(
+                gresp, rosidl_runtime_cpp::MessageInitialization::ALL);
+            for (uint32_t i = 0; i < send_goal_response_members->member_count_; ++i) {
+                const auto &m = send_goal_response_members->members_[i];
+                if (std::strcmp(m.name_, "accepted") == 0) {
+                    *reinterpret_cast<bool *>(static_cast<uint8_t *>(gresp) + m.offset_) =
+                        (call_status == DRM_OK);
+                }
+            }
+            const rcl_ret_t sg = rcl_action_send_goal_response(&server, &gheader, gresp);
+            (void)sg;
+            send_goal_response_members->fini_function(gresp);
+            ::operator delete(gresp);
+            (void)gh;
+            return DRM_OK;
+        }
+        send_goal_request_members->fini_function(greq);
+        ::operator delete(greq);
+        // Result request.
+        void *rreq = ::operator new(get_result_request_members->size_of_);
+        get_result_request_members->init_function(rreq,
+                                                  rosidl_runtime_cpp::MessageInitialization::ALL);
+        rmw_request_id_t rheader{};
+        tr = rcl_action_take_result_request(&server, &rheader, rreq);
+        if (tr == RCL_RET_OK) {
+            progressed = true;
+            void *rresp = ::operator new(get_result_response_members->size_of_);
+            get_result_response_members->init_function(
+                rresp, rosidl_runtime_cpp::MessageInitialization::ALL);
+            for (uint32_t i = 0; i < get_result_response_members->member_count_; ++i) {
+                const auto &m = get_result_response_members->members_[i];
+                if (std::strcmp(m.name_, "status") == 0) {
+                    *reinterpret_cast<int8_t *>(static_cast<uint8_t *>(rresp) + m.offset_) =
+                        GOAL_STATE_SUCCEEDED;
+                } else if (std::strcmp(m.name_, "result") == 0 && !result_cdr.empty()) {
+                    rmw_serialized_message_t rsm = rmw_get_zero_initialized_serialized_message();
+                    rsm.buffer = result_cdr.data();
+                    rsm.buffer_length = result_cdr.size();
+                    rsm.buffer_capacity = result_cdr.size();
+                    const rmw_ret_t dr = rmw_deserialize(
+                        &rsm, result_ts, static_cast<uint8_t *>(rresp) + m.offset_);
+                    (void)dr;
+                }
+            }
+            const rcl_ret_t sr = rcl_action_send_result_response(&server, &rheader, rresp);
+            (void)sr;
+            get_result_response_members->fini_function(rresp);
+            ::operator delete(rresp);
+            get_result_request_members->fini_function(rreq);
+            ::operator delete(rreq);
+            return DRM_OK;
+        }
+        get_result_request_members->fini_function(rreq);
+        ::operator delete(rreq);
+        return progressed ? DRM_OK : DRM_ERR_NO_SAMPLE;
+    }
+};
+
+bool parse_ros_action_mapping(const std::string &spec, RosActionChannel *out) {
+    if (spec.rfind("ract:", 0) != 0)
+        return false;
+    ServiceChannel tmp;
+    ServiceChannel *t = &tmp;
+    if (!parse_service_mapping("rpc:" + spec.substr(5), t))
+        return false;
+    out->drm_request = tmp.drm_request;
+    out->drm_cancel = tmp.drm_cancel;
+    out->drm_event = tmp.drm_event;
+    out->ros_action = tmp.ros_service;
+    out->ros_type = tmp.ros_type;
+    out->client_id = tmp.client_id;
+    return true;
+}
+
 extern "C" drm_status action_phase_handler(void *user, uint32_t phase_index, uint8_t *state,
                                            size_t *state_len, size_t state_cap,
                                            uint8_t cancel_requested) {
@@ -949,6 +1189,7 @@ int main(int argc, char **argv) {
     std::vector<std::unique_ptr<ServiceChannel>> services;
     std::vector<std::unique_ptr<RosServiceChannel>> ros_services;
     std::vector<std::unique_ptr<ActionChannel>> action_channels;
+    std::vector<std::unique_ptr<RosActionChannel>> ros_actions;
     double duration_s = 0.0;
     for (int i = 3; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -958,6 +1199,43 @@ int main(int argc, char **argv) {
                 return 2;
             }
             duration_s = std::atof(argv[++i]);
+            continue;
+        }
+        if (arg.rfind("ract:", 0) == 0) {
+            auto sc = std::make_unique<RosActionChannel>();
+            if (!parse_ros_action_mapping(arg, sc.get())) {
+                std::cerr << "bridge: malformed action mapping `" << arg << "`\n";
+                return 2;
+            }
+            std::string *topics[3] = {&sc->drm_request, &sc->drm_cancel, &sc->drm_event};
+            for (int j = 0; j < 3; ++j) {
+                const auto entry = config.topics.find(*topics[j]);
+                if (entry == config.topics.end()) {
+                    std::cerr << "bridge: action mapping names `" << *topics[j]
+                              << "`, which the deployment does not declare\n";
+                    return 3;
+                }
+                const auto &conn = entry->second;
+                if (!unhex(conn.schema_hash, sc->schema[j]) ||
+                    !unhex(conn.layout_hash, sc->layout[j])) {
+                    std::cerr << "bridge: " << *topics[j] << ": malformed contract digest\n";
+                    return 3;
+                }
+                sc->segment[j] = segment_name(config.deployment_id, conn.slot);
+                sc->cfg[j].segment_name = sc->segment[j].c_str();
+                sc->cfg[j].topic_name = topics[j]->c_str();
+                sc->cfg[j].lock_dir = lock_dir.c_str();
+                sc->cfg[j].schema_hash = sc->schema[j];
+                sc->cfg[j].layout_hash = sc->layout[j];
+                sc->cfg[j].topic_handle = static_cast<uint32_t>(conn.slot);
+                sc->cfg[j].sample_max = conn.payload_capacity;
+                sc->cfg[j].depth = conn.history_depth;
+                sc->cfg[j].pool = conn.pool_size;
+                sc->cfg[j].overflow_policy = conn.overflow == "reject" ? 1 : 0;
+                sc->cfg[j].timeout_ms = 5000;
+                sc->cfg[j].slot_align = conn.slot_align;
+            }
+            ros_actions.push_back(std::move(sc));
             continue;
         }
         if (arg.rfind("act:", 0) == 0) {
@@ -1086,7 +1364,8 @@ int main(int argc, char **argv) {
         channel.connection = entry->second;
         channels.push_back(std::move(channel));
     }
-    if (channels.empty() && services.empty() && ros_services.empty() && action_channels.empty()) {
+    if (channels.empty() && services.empty() && ros_services.empty() && action_channels.empty() &&
+        ros_actions.empty()) {
         std::cerr << "bridge: no declared mappings\n";
         return 2;
     }
@@ -1104,6 +1383,18 @@ int main(int argc, char **argv) {
     rclcpp::init(argc, argv);
     auto node = std::make_shared<rclcpp::Node>("drm_bridge_ros2");
 
+    for (auto &scp : ros_actions) {
+        RosActionChannel &sc = *scp;
+        if (!sc.init(node, sc.ros_action, sc.ros_type))
+            return 4;
+        const drm_status st = drm_rpc_client_open(
+            &sc.cfg[0], &sc.cfg[1], &sc.cfg[2], sc.client_id, 9002, 4, &sc.client);
+        if (st != DRM_OK) {
+            std::cerr << "bridge: ROS action " << sc.ros_action << ": drm_rpc_client_open -> "
+                      << st << "\n";
+            return 1;
+        }
+    }
     for (auto &scp : action_channels) {
         ActionChannel &sc = *scp;
         sc.bridge = std::make_unique<ActionBridge>();
@@ -1241,6 +1532,11 @@ int main(int argc, char **argv) {
         std::cout << "  act " << sc.ros_action << " @ " << sc.ros_type << " <-> drm "
                   << sc.drm_request << "," << sc.drm_cancel << "," << sc.drm_event << "\n";
     }
+    for (const auto &scp : ros_actions) {
+        const RosActionChannel &sc = *scp;
+        std::cout << "  ract " << sc.ros_action << " @ " << sc.ros_type << " <-> drm "
+                  << sc.drm_request << "," << sc.drm_cancel << "," << sc.drm_event << "\n";
+    }
     std::cout.flush();
 
     // Main loop: pump DRM -> ROS channels. A DRM read failure on one channel never
@@ -1263,6 +1559,19 @@ int main(int argc, char **argv) {
             } else if (status != DRM_ERR_NO_SAMPLE && status != DRM_ERR_RETRY) {
                 std::cerr << "bridge: " << channel.drm_topic << ": read -> " << status
                           << " (missed " << missed << ")\n";
+            }
+        }
+        for (auto &scp : ros_actions) {
+            if (scp->client == nullptr)
+                continue;
+            const uint64_t now_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+            const drm_status status = scp->step(now_ns);
+            if (status != DRM_OK && status != DRM_ERR_NO_SAMPLE && status != DRM_ERR_RETRY) {
+                std::cerr << "bridge: ROS action " << scp->ros_action << ": step -> " << status
+                          << "\n";
             }
         }
         for (auto &scp : action_channels) {
@@ -1320,6 +1629,13 @@ int main(int argc, char **argv) {
             scp->server = nullptr;
         }
         scp->bridge.reset();
+    }
+    for (auto &scp : ros_actions) {
+        if (scp->client != nullptr) {
+            (void)drm_rpc_client_close(scp->client);
+            scp->client = nullptr;
+        }
+        scp->fini();
     }
     for (auto &scp : ros_services) {
         if (scp->client != nullptr) {

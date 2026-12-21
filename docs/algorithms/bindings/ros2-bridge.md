@@ -41,7 +41,10 @@ client (`drm_rpc_client_*`) for each request. Action mappings use
 `act:ros:<action>@<type>=drm:<req>,<cancel>,<event>[;client=N]`: the bridge runs
 a DRM RPC action server whose two phases send the ROS goal through
 `rclcpp_action::GenericClient` and return the serialized ROS result. Feedback is
-currently advisory-only (not forwarded).
+currently advisory-only (not forwarded). `ract:ros:<action>@<type>=...` is the
+reverse: the bridge runs an `rcl_action_server_t` and forwards each ROS goal to
+a DRM RPC action server through `drm_rpc_call`, returning the terminal result.
+Goal/result work; feedback and cancel forwarding remain open.
 
 ## Invariants
 
@@ -108,7 +111,11 @@ fn main(deployment_json, lock_dir, mappings) -> ExitCode {
    with two phases: phase 0 deserializes the goal CDR and sends it through
    `rclcpp_action::GenericClient`, phase 1 waits for the ROS result, serializes
    the `Result` message to CDR, and returns it as the terminal payload.
-7. **Shutdown.** Every attachment is closed; the segment outlives the bridge if
+7. **ROS → DRM action.** `ract:` mappings create an `rcl_action_server_t`, take
+   each goal request, serialize the nested Goal message, call `drm_rpc_call`
+   against a DRM RPC action server, send the accepted goal response, then serve
+   result requests with the serialized DRM result.
+8. **Shutdown.** Every attachment is closed; the segment outlives the bridge if
    the publisher still holds it.
 
 ## Edge Cases & Errors
@@ -142,3 +149,4 @@ fn main(deployment_json, lock_dir, mappings) -> ExitCode {
 | `rpc_service_probe.sh` | DRM RPC client → bridge → real ROS 2 `SetBool` service → DRM client |
 | `rpc_ros_to_drm_probe.sh` | real ROS 2 `SetBool` client → bridge → DRM RPC server → response |
 | `rpc_action_probe.sh` | DRM RPC action client → bridge → real ROS 2 `Fibonacci` action server → result |
+| `ros_rpc_action_probe.sh` | real ROS 2 `Fibonacci` action client → bridge → DRM RPC action server → result |

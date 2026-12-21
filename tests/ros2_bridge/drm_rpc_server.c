@@ -48,14 +48,30 @@ static drm_status handler(void *user, const uint8_t *req, size_t req_len, uint8_
     return DRM_OK;
 }
 
+static drm_status action_handler(void *user, uint32_t phase, uint8_t *state, size_t *state_len,
+                                 size_t cap, uint8_t cancel) {
+    (void)user;
+    (void)phase;
+    (void)cancel;
+    (void)state_len;
+    static const uint8_t result[] = {0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+                                     0x2a, 0x00, 0x00, 0x00};
+    if (cap < sizeof result)
+        return DRM_ERR_INVALID_ARG;
+    memcpy(state, result, sizeof result);
+    *state_len = sizeof result;
+    return DRM_OK;
+}
+
 int main(int argc, char **argv) {
-    if (argc != 11) {
+    if (argc != 11 && argc != 12) {
         fprintf(stderr,
                 "usage: %s <lock_dir> <deployment_id> <schema_hex> <layout_hex> <cap> <depth> "
-                "<pool> <align> <client_id> <duration_ms>\n",
+                "<pool> <align> <client_id> <duration_ms> [action]\n",
                 argv[0]);
         return 2;
     }
+    const int action_mode = argc == 12 && strcmp(argv[11], "action") == 0;
     const char *lock_dir = argv[1];
     const char *dep = argv[2];
     uint8_t schema[16], layout[16];
@@ -92,8 +108,11 @@ int main(int argc, char **argv) {
         cfg[i].slot_align = align;
     }
     drm_rpc_server *server = NULL;
-    drm_status st = drm_rpc_server_open(&cfg[0], &cfg[1], &cfg[2], client_id, 4, handler, NULL,
-                                        &server);
+    drm_status st = action_mode
+                        ? drm_rpc_server_open_action(&cfg[0], &cfg[1], &cfg[2], client_id, 4, 1,
+                                                     action_handler, NULL, &server)
+                        : drm_rpc_server_open(&cfg[0], &cfg[1], &cfg[2], client_id, 4, handler,
+                                              NULL, &server);
     if (st != DRM_OK) {
         fprintf(stderr, "server_open -> %d\n", st);
         return 1;
