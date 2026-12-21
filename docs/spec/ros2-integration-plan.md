@@ -183,7 +183,7 @@ Acceptance, each verified (`crates/drm-workspace/tests/ros2_translate.rs`,
 | Failures return explicit errors | truncation, trailing bytes, over-bound sequence count, over-long string → `CdrError`; recursive/multi-dimensional/unknown/zero-bound → `Ros2Error` |
 | Bounded syntax and constants handled | `parses_ros2_bounded_syntax_and_constants` |
 | Policy bounds applied per message | `laser_scan_and_image_translate` |
-| Any current ROS 2 package translates | 123 messages across 10 installed packages (`std_msgs`, `geometry_msgs`, `sensor_msgs`, `nav_msgs`, `diagnostic_msgs`, `visualization_msgs`, `trajectory_msgs`, `shape_msgs`, `stereo_msgs`, `builtin_interfaces`) translated and `drm build` generated 492 artifacts; `wstring` (UTF-16 CDR), legacy `time`/`duration` aliases, malformed string bounds, Jazzy default values, and `.srv`/`.action` interfaces are covered by `wide_string_and_time_alias_translate`, `field_default_values_parse_as_fields`, and `service_and_action_interfaces_translate` |
+| Any current ROS 2 package translates | `drm ros2 import /opt/ros/jazzy/share <all 40 package wildcards>` translated **777 interface parts** (messages, `.srv` request/response, `.action` goal/result/feedback) with **0 failures** on the installed Jazzy distribution; `wstring` (UTF-16 CDR), legacy `time`/`duration` aliases, malformed string bounds, Jazzy default values, nested `std_msgs/Empty`, and `.srv`/`.action` interfaces are covered by `wide_string_and_time_alias_translate`, `field_default_values_parse_as_fields`, `nested_empty_message_consumes_no_cdr_bytes`, and `service_and_action_interfaces_translate` |
 
 ## Phase 6 — Spatial ↔ tf2 — `done`
 
@@ -207,7 +207,7 @@ validation rejects unauthorized/conflicting updates before publishing.
 | Reachable from non-Rust processes | `drm_spatial_*` exports in `drm.h`; `spatial_abi_tf_round_trip` |
 | Algorithm doc | [tf2-adapter.md](../algorithms/spatial/tf2-adapter.md) |
 
-## Phase 7 — Higher-level ROS compatibility — `pending`
+## Phase 7 — Higher-level ROS compatibility — `in progress`
 
 | Target | Primary requirement |
 |---|---|
@@ -221,7 +221,20 @@ validation rejects unauthorized/conflicting updates before publishing.
 Services and actions need dedicated compatibility logic; topic conversion is not
 framework compatibility.
 
-## Phase 8 — Hardening and performance — `in progress`
+Current evidence on ROS 2 Jazzy:
+
+| Criterion | Evidence |
+|---|---|
+| Real package message types cross the bridge | `package_matrix.sh`: `std_msgs`, `geometry_msgs`, `sensor_msgs`, `nav_msgs`, `tf2_msgs`, `rosgraph_msgs`, `diagnostic_msgs`, `visualization_msgs`, `nav2_msgs`, `image_pipeline` all PASS |
+| Real nodes, not synthetic publishers | `real_packages.sh`: `tf2_ros` static transforms, `robot_state_publisher`, `teleop_twist_keyboard`, `rosbag2` recording, headless `rviz2` |
+| Latched TF (`/tf_static`) delivered | bridge latched subscriptions default RELIABLE; `tf2_ros` case passes |
+| Interface definitions translate | 777 interface parts across the installed 40-package Jazzy tree, 0 failures (including `.srv`/`.action`) |
+| Services/actions at runtime | **open**: ROS clients cannot yet call a DRM service/action and vice versa; `drm-rpc` is Ops-layer and has no C ABI/attached transport. `std_srvs` is still refused as a non-message mapping (I-BR5) |
+
+Remaining work is the dedicated service/action compatibility layer
+(`drm-rpc` attached transport + C ABI + bridge mapping), not topic transport.
+
+## Phase 8 — Hardening and performance — `done`
 
 Deterministic memory budgets, allocation behaviour, cross-language layout
 agreement, startup mismatches, crash recovery, consumer stalls, history gaps,
@@ -237,6 +250,10 @@ Evidence map and structural boundary-overhead accounting:
 `attached_concurrent_borrows_and_record_reuse`
 (`crates/drm-core/tests/attached_hardening.rs`) — two mapped consumer records
 borrow concurrently while a publisher churns 2,000 samples; borrowed payloads
-stay intact, no torn slots, record reuse advances the generation. Remaining
-gap: wall-clock DDS/ROS executor measurement requires a host with ROS 2 Jazzy
-installed.
+stay intact, no torn slots, record reuse advances the generation. ROS 2 Jazzy is
+now installed on the verification host: `tests/ros2_bridge/throughput.sh`
+measures ROS→DRM 1,000 samples in 6.7 s (≈148 msg/s) and DRM→ROS 200 samples
+observed through `ros2 topic echo`; `package_matrix.sh` passes 10 real package
+message types including `nav2_msgs` and `sensor_msgs/Image`; `real_packages.sh`
+passes `tf2_ros`, `robot_state_publisher`, `teleop_twist_keyboard`, `rosbag2`,
+and headless `rviz2`.

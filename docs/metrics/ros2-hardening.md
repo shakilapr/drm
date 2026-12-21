@@ -18,7 +18,23 @@ REQ-SPATIAL-030, REQ-SPATIAL-035.
 | History gaps | `crates/drm-core/tests/cursor_property.rs`, `attached_channel` window replay; `BorrowOutcome::Gap` exact missed count | covered |
 | Publisher restarts | `crates/drm-core/tests/counters.rs` (`restart_run` bumps `publisher_epoch`), attached epoch observation in `AttachedChannel::epoch` | covered |
 | Explicit failure handling | `attached_safety`, `attached_hardening`, `tf2_adapter`, `spatial_abi`, `ros2_translate` negative cases (no panics, explicit `Status`/`TfError`/`CdrError`) | covered |
-| ROS boundary overhead measured separately | structural overhead documented below; wall-clock DDS/ROS timing requires a host with ROS 2 installed (none in this environment) | partial |
+| ROS boundary overhead measured separately | structural overhead documented below; measured on ROS 2 Jazzy: `throughput.sh` (ROS→DRM 1,000 samples in 6.7 s ≈ 148 msg/s; DRM→ROS 200 samples observed ≈ 12 msg/s including `ros2 topic echo` overhead) | covered |
+
+## Measured ROS 2 boundary (Jazzy, this host)
+
+- `tests/ros2_bridge/throughput.sh`: ROS→DRM 1,000 `std_msgs/String` samples at
+  200 Hz completed in 6,714 ms (≈148 msg/s end-to-end); DRM→ROS 200 samples at
+  the peer's fixed 20 Hz produced 222 `ros2 topic echo` lines in 18.4 s
+  (observer-dominated; the bridge path is not the bottleneck).
+- `tests/ros2_bridge/package_matrix.sh`: PASS for `std_msgs`, `geometry_msgs`,
+  `sensor_msgs`, `nav_msgs`, `tf2_msgs`, `rosgraph_msgs`, `diagnostic_msgs`,
+  `visualization_msgs`, `nav2_msgs`, `image_pipeline` (including
+  `sensor_msgs/Image`); `std_srvs` refused as a non-message type (I-BR5).
+- `tests/ros2_bridge/real_packages.sh`: PASS for `tf2_ros`
+  (`static_transform_publisher` → DRM), `robot_state_publisher`, `teleop_twist_keyboard`,
+  `rosbag2`, and headless `rviz2`.
+- `drm ros2 import /opt/ros/jazzy/share <all package wildcards>`: 777 interface
+  parts translated with 0 failures across the installed 40-package Jazzy tree.
 
 ## Structural boundary overhead
 

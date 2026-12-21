@@ -38,6 +38,12 @@ mod ros2_translate {
                 "Header",
                 "builtin_interfaces/Time stamp\nstring frame_id\n",
             ),
+            ("std_msgs", "Empty", ""),
+            (
+                "demo_msgs",
+                "HasEmpty",
+                "std_msgs/Empty result\nuint16 code\n",
+            ),
             (
                 "geometry_msgs",
                 "Point",
@@ -166,6 +172,7 @@ impl W {{
         while (self.b.len() - 4) % a != 0 {{ self.b.push(0); }}
     }}
     fn u32(&mut self, v: u32) {{ self.align(4); self.b.extend_from_slice(&v.to_le_bytes()); }}
+    fn u16(&mut self, v: u16) {{ self.align(2); self.b.extend_from_slice(&v.to_le_bytes()); }}
     fn i32(&mut self, v: i32) {{ self.u32(v as u32); }}
     fn u8(&mut self, v: u8) {{ self.b.push(v); }}
     fn f32(&mut self, v: f32) {{ self.align(4); self.b.extend_from_slice(&v.to_le_bytes()); }}
@@ -331,6 +338,30 @@ fn main() {{
     assert_eq!(decoded.x, 7);
 "#;
         compile_and_run(&root, &target, &mapping, body, "defaults");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// REQ: REQ-TOOL-087 — a nested field-less message (`std_msgs/Empty`) is a
+    /// marker value on the wire; it becomes a one-byte placeholder record and
+    /// consumes no CDR bytes.
+    #[test]
+    fn nested_empty_message_consumes_no_cdr_bytes() {
+        let store = fixture_store();
+        let tr = translate(&store, "demo_msgs/HasEmpty", &BoundsPolicy::default())
+            .unwrap_or_else(|e| unreachable!("translate: {e}"));
+        assert!(tr.schema.contains("record StdMsgsEmpty"), "{}", tr.schema);
+        assert!(tr.schema.contains("empty: u8"), "{}", tr.schema);
+        let root = scratch("empty-nested");
+        let (target, mapping) = generate(&tr, &root);
+        let body = r#"
+    let mut w = W::new();
+    w.u16(7);
+    let mut dst = [0u8; mapping::SAMPLE_MAX];
+    let n = mapping::cdr_to_drm(&w.b, &mut dst).expect("cdr_to_drm");
+    let decoded = topic::decode(&dst[..n]).expect("decode");
+    assert_eq!(decoded.code, 7);
+"#;
+        compile_and_run(&root, &target, &mapping, body, "empty-nested");
         let _ = fs::remove_dir_all(&root);
     }
 

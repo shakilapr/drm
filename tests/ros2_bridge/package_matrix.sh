@@ -83,6 +83,8 @@ run_case tf2_msgs           tf2_msgs/msg/TFMessage     /drm_t_tf            "{tr
 run_case rosgraph_msgs      rosgraph_msgs/msg/Clock    /drm_t_clock         "{clock: {sec: 1, nanosec: 0}}"
 run_case diagnostic_msgs    diagnostic_msgs/msg/DiagnosticArray /drm_t_diag  "{status: []}"
 run_case visualization_msgs visualization_msgs/msg/MarkerArray /drm_t_markers "{markers: []}"
+run_case nav2_msgs        nav2_msgs/msg/SpeedLimit  /drm_t_speed         "{header: {frame_id: 'map'}, percentage: true, speed_limit: 50.0}"
+run_case image_pipeline   sensor_msgs/msg/Image     /drm_t_image         "{header: {frame_id: 'camera'}, height: 2, width: 2, encoding: 'rgb8', step: 6, data: [0,0,0,0,0,0,0,0,0,0,0,0]}"
 run_case std_srvs           std_srvs/srv/Empty         /drm_t_unused        "{}"
 
 echo

@@ -44,6 +44,7 @@ struct Translation { topic, topic_stem, package, message, schema,
 | constants (`TYPE NAME=VALUE`) | dropped (not wire fields) |
 | field default values (`TYPE name VALUE`, Jazzy syntax) | field kept; default value ignored on the wire (`#`/`=` inside quoted defaults safe) |
 | field-less message (`std_msgs/Empty`) | `@history: latest` (an attribute makes the topic legal) |
+| nested field-less message (`std_msgs/Empty` field) | one-byte placeholder record `empty: u8`; consumes no CDR bytes |
 | `.srv` (`request\n---\nresponse`) | two translations: `<name>_request`, `<name>_response` |
 | `.action` (`goal\n---\nresult\n---\nfeedback`) | three translations: `<name>_goal`, `_result`, `_feedback` |
 
@@ -115,6 +116,7 @@ the first error.
 | `laser_scan_and_image_translate` | policy bounds applied (`f32[<=N]`, `bytes[<=N]`) |
 | `wide_string_and_time_alias_translate` | `wstring` UTF-16 CDR → canonical UTF-8, legacy `time`/`duration` aliases |
 | `field_default_values_parse_as_fields` | Jazzy default values (including quoted `#`/`=`) kept as fields |
+| `nested_empty_message_consumes_no_cdr_bytes` | `std_msgs/Empty` field → placeholder record, no CDR bytes consumed |
 | `service_and_action_interfaces_translate` | `.srv` → request/response; `.action` → goal/result/feedback; bad section count → `Parse` |
 | `load_dir_scans_message_tree` | `<pkg>/msg/*.msg` discovery |
 | `drm-cli ros2::import_writes_schema_and_mapping` | CLI writes `.drm` + mapping files |

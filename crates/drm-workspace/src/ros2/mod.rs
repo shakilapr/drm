@@ -662,6 +662,17 @@ fn translate_message(
     let mut schema_text = String::new();
     for (key, msg) in &records {
         if msg.fields.is_empty() {
+            if key == "std_msgs/Empty" {
+                let ident = record_idents
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_else(|| pascal(&msg.name));
+                // ROS uses a field-less message as a marker value (`std_msgs/Empty`).
+                // DRM records cannot be empty, so the translator emits a one-byte
+                // placeholder that consumes no CDR bytes.
+                let _ = writeln!(schema_text, "record {ident} {{\nempty: u8\n}}\n");
+                continue;
+            }
             return Err(Ros2Error::Unsupported(format!(
                 "nested message `{key}` has no fields and cannot be a DRM record"
             )));
@@ -1123,6 +1134,20 @@ fn generate_rust_mapping(
             .get(key)
             .cloned()
             .ok_or_else(|| Ros2Error::UnknownMessage(key.clone()))?;
+        if msg.fields.is_empty() {
+            if key == "std_msgs/Empty" {
+                // Placeholder reader: consumes no CDR bytes; writes the single
+                // canonical placeholder byte.
+                let _ = writeln!(
+                    s,
+                    "fn read_{ident}(_r: &mut CdrReader<'_>, dst: &mut [u8]) -> Result<usize, CdrError> {{\n    if let Some(first) = dst.first_mut() {{ *first = 0; }}\n    Ok(0)\n}}\n"
+                );
+                continue;
+            }
+            return Err(Ros2Error::Unsupported(format!(
+                "nested message `{key}` has no fields and cannot be a DRM record"
+            )));
+        }
         let rec = topic_file
             .records
             .iter()
