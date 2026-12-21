@@ -183,7 +183,7 @@ Acceptance, each verified (`crates/drm-workspace/tests/ros2_translate.rs`,
 | Failures return explicit errors | truncation, trailing bytes, over-bound sequence count, over-long string → `CdrError`; recursive/multi-dimensional/unknown/zero-bound → `Ros2Error` |
 | Bounded syntax and constants handled | `parses_ros2_bounded_syntax_and_constants` |
 | Policy bounds applied per message | `laser_scan_and_image_translate` |
-| Any current ROS 2 package translates | 123 messages across 10 installed packages (`std_msgs`, `geometry_msgs`, `sensor_msgs`, `nav_msgs`, `diagnostic_msgs`, `visualization_msgs`, `trajectory_msgs`, `shape_msgs`, `stereo_msgs`, `builtin_interfaces`) translated and `drm build` generated 492 artifacts; `wstring` (UTF-16 CDR), legacy `time`/`duration` aliases, and malformed string bounds are covered by `wide_string_and_time_alias_translate` |
+| Any current ROS 2 package translates | 123 messages across 10 installed packages (`std_msgs`, `geometry_msgs`, `sensor_msgs`, `nav_msgs`, `diagnostic_msgs`, `visualization_msgs`, `trajectory_msgs`, `shape_msgs`, `stereo_msgs`, `builtin_interfaces`) translated and `drm build` generated 492 artifacts; `wstring` (UTF-16 CDR), legacy `time`/`duration` aliases, malformed string bounds, Jazzy default values, and `.srv`/`.action` interfaces are covered by `wide_string_and_time_alias_translate`, `field_default_values_parse_as_fields`, and `service_and_action_interfaces_translate` |
 
 ## Phase 6 — Spatial ↔ tf2 — `done`
 

@@ -10,7 +10,10 @@ mod ros2_translate {
 
     use drm_workspace::codegen::{FingerprintDb, GenKind, Lang, execute, out_path, plan};
     use drm_workspace::model::{PackageInput, TreeInput, build};
-    use drm_workspace::ros2::{BoundsPolicy, Ros2Error, Ros2Store, Translation, translate};
+    use drm_workspace::ros2::{
+        BoundsPolicy, Ros2Error, Ros2Store, Translation, translate, translate_action,
+        translate_service,
+    };
 
     fn scratch(tag: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -207,6 +210,58 @@ fn main() {{
         assert!(tr.schema.contains("vec: f32[4]"), "{}", tr.schema);
         assert!(tr.schema.contains("status: u8"), "{}", tr.schema);
         assert!(!tr.schema.contains("STATUS_OK"), "{}", tr.schema);
+    }
+
+    /// REQ: REQ-TOOL-087 — `.srv` and `.action` definitions translate into
+    /// request/response and goal/result/feedback topic translations, including
+    /// nested message records.
+    #[test]
+    fn service_and_action_interfaces_translate() {
+        let mut store = fixture_store();
+        store.insert_service(
+            "nav_msgs",
+            "GetPlan",
+            "geometry_msgs/PoseStamped start\ngeometry_msgs/PoseStamped goal\nfloat32 tolerance\n---\ngeometry_msgs/PoseStamped plan\nuint16 status\n",
+        );
+        store.insert_action(
+            "nav_msgs",
+            "Navigate",
+            "geometry_msgs/PoseStamped target\n---\nfloat32 distance\n---\ngeometry_msgs/PoseStamped current\n",
+        );
+        let srv = translate_service(&store, "nav_msgs/srv/GetPlan", &BoundsPolicy::default())
+            .unwrap_or_else(|e| unreachable!("service: {e}"));
+        assert_eq!(srv.service, "GetPlan");
+        assert_eq!(srv.request.topic, "nav_msgs/get_plan_request");
+        assert_eq!(srv.response.topic, "nav_msgs/get_plan_response");
+        assert!(
+            srv.request.schema.contains("start: "),
+            "{}",
+            srv.request.schema
+        );
+        assert!(
+            srv.response.schema.contains("plan: "),
+            "{}",
+            srv.response.schema
+        );
+        assert!(srv.request.rust_mapping.contains("cdr_to_drm"));
+
+        let act = translate_action(&store, "nav_msgs/action/Navigate", &BoundsPolicy::default())
+            .unwrap_or_else(|e| unreachable!("action: {e}"));
+        assert_eq!(act.goal.topic, "nav_msgs/navigate_goal");
+        assert_eq!(act.result.topic, "nav_msgs/navigate_result");
+        assert_eq!(act.feedback.topic, "nav_msgs/navigate_feedback");
+        assert!(
+            act.feedback.schema.contains("current: "),
+            "{}",
+            act.feedback.schema
+        );
+
+        // Wrong section count is an explicit parse error.
+        store.insert_service("nav_msgs", "Broken", "uint8 a\n");
+        match translate_service(&store, "nav_msgs/srv/Broken", &BoundsPolicy::default()) {
+            Err(Ros2Error::Parse { .. }) => {}
+            other => unreachable!("expected section parse error, got {other:?}"),
+        }
     }
 
     /// REQ: REQ-TOOL-087 — `wstring` (UTF-16 CDR) and legacy `time`/`duration`

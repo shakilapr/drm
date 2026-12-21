@@ -44,6 +44,8 @@ struct Translation { topic, topic_stem, package, message, schema,
 | constants (`TYPE NAME=VALUE`) | dropped (not wire fields) |
 | field default values (`TYPE name VALUE`, Jazzy syntax) | field kept; default value ignored on the wire (`#`/`=` inside quoted defaults safe) |
 | field-less message (`std_msgs/Empty`) | `@history: latest` (an attribute makes the topic legal) |
+| `.srv` (`request\n---\nresponse`) | two translations: `<name>_request`, `<name>_response` |
+| `.action` (`goal\n---\nresult\n---\nfeedback`) | three translations: `<name>_goal`, `_result`, `_feedback` |
 
 Defaults: `string_bound=64`, `string_array_elem=64`, `string_array_count=64`,
 `array_bound=64`, `record_array_bound=16`, `bytes_bound=65536`. Every bound is
@@ -56,7 +58,7 @@ that fails parser validation (`InvalidSchema`).
 ## Functions
 
 ```rust
-Ros2Store::load_dir(root) -> Result<Ros2Store, Ros2Error>   // scans */msg/*.msg
+Ros2Store::load_dir(root) -> Result<Ros2Store, Ros2Error>   // scans */msg/*.msg, */srv/*.srv, */action/*.action
 parse_msg(pkg, name, text) -> Result<RosMessage, Ros2Error>
 translate(store, target, policy) -> Result<Translation, Ros2Error>
   // 1. resolve target, DFS nested messages post-order (cycle check)
@@ -65,6 +67,9 @@ translate(store, target, policy) -> Result<Translation, Ros2Error>
   // 4. parse + canonicalise the generated .drm text (toolchain validation)
   // 5. compute layout with canon::layout_struct_with
   // 6. generate straight-line Rust mapping (CDR -> canonical DRM bytes)
+translate_service(store, "pkg/srv/Name", policy) -> Result<ServiceTranslation, Ros2Error>
+translate_action(store, "pkg/action/Name", policy) -> Result<ActionTranslation, Ros2Error>
+  // split on `---` lines; translate each section with the same pipeline
 ```
 
 Generated mapping module (`rust_mapping`):
@@ -93,9 +98,11 @@ drm ros2 import <msg-root> <pkg/Msg|pkg/*>... [--out <dir>]
 ```
 
 Writes `<out>/packages/<pkg>/topics/<stem>.drm` and
-`<out>/.drm/ros2/<pkg>/<stem>.rs`. `pkg/*` expands to every message in the
-package; per-message failures are reported and the command exits non-zero if
-any failed. Explicit targets fail on the first error.
+`<out>/.drm/ros2/<pkg>/<stem>.rs`. `pkg/*` expands to every interface in the
+package (messages, services, actions); services write `_request`/`_response`
+and actions write `_goal`/`_result`/`_feedback`. Per-interface failures are
+reported and the command exits non-zero if any failed. Explicit targets fail on
+the first error.
 
 ## Test Matrix
 
@@ -108,5 +115,6 @@ any failed. Explicit targets fail on the first error.
 | `laser_scan_and_image_translate` | policy bounds applied (`f32[<=N]`, `bytes[<=N]`) |
 | `wide_string_and_time_alias_translate` | `wstring` UTF-16 CDR → canonical UTF-8, legacy `time`/`duration` aliases |
 | `field_default_values_parse_as_fields` | Jazzy default values (including quoted `#`/`=`) kept as fields |
+| `service_and_action_interfaces_translate` | `.srv` → request/response; `.action` → goal/result/feedback; bad section count → `Parse` |
 | `load_dir_scans_message_tree` | `<pkg>/msg/*.msg` discovery |
 | `drm-cli ros2::import_writes_schema_and_mapping` | CLI writes `.drm` + mapping files |

@@ -249,6 +249,21 @@ impl Ros2Store {
             .insert(format!("{package}/{name}"), text.to_string());
     }
 
+    /// Adds one service definition from `.srv` source text (`req\n---\nresp`).
+    /// REQ: REQ-TOOL-087.
+    pub fn insert_service(&mut self, package: &str, name: &str, text: &str) {
+        self.raw
+            .insert(format!("{package}/srv/{name}"), text.to_string());
+    }
+
+    /// Adds one action definition from `.action` source text
+    /// (`goal\n---\nresult\n---\nfeedback`).
+    /// REQ: REQ-TOOL-087.
+    pub fn insert_action(&mut self, package: &str, name: &str, text: &str) {
+        self.raw
+            .insert(format!("{package}/action/{name}"), text.to_string());
+    }
+
     /// Parses a message key (`pkg/Name` or `pkg/msg/Name`) on demand.
     /// REQ: REQ-TOOL-087.
     ///
@@ -263,10 +278,43 @@ impl Ros2Store {
         parse_msg(&package, &name, text)
     }
 
-    /// All message keys in the store, sorted.
+    /// All message keys in the store, sorted (`pkg/Name`).
     /// REQ: REQ-TOOL-087.
     #[must_use]
     pub fn keys(&self) -> Vec<String> {
+        self.raw
+            .keys()
+            .filter(|k| k.split('/').count() == 2)
+            .cloned()
+            .collect()
+    }
+
+    /// All service keys in the store, sorted (`pkg/srv/Name`).
+    /// REQ: REQ-TOOL-087.
+    #[must_use]
+    pub fn service_keys(&self) -> Vec<String> {
+        self.raw
+            .keys()
+            .filter(|k| k.split('/').count() == 3 && k.split('/').nth(1) == Some("srv"))
+            .cloned()
+            .collect()
+    }
+
+    /// All action keys in the store, sorted (`pkg/action/Name`).
+    /// REQ: REQ-TOOL-087.
+    #[must_use]
+    pub fn action_keys(&self) -> Vec<String> {
+        self.raw
+            .keys()
+            .filter(|k| k.split('/').count() == 3 && k.split('/').nth(1) == Some("action"))
+            .cloned()
+            .collect()
+    }
+
+    /// All interface keys (messages, services, actions), sorted.
+    /// REQ: REQ-TOOL-087.
+    #[must_use]
+    pub fn interface_keys(&self) -> Vec<String> {
         self.raw.keys().cloned().collect()
     }
 }
@@ -284,7 +332,7 @@ fn walk(dir: &Path, store: &mut Ros2Store) -> Result<(), Ros2Error> {
             continue;
         }
         let dir_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if dir_name == "msg" {
+        if matches!(dir_name, "msg" | "srv" | "action") {
             let package = path
                 .parent()
                 .and_then(|p| p.file_name())
@@ -296,7 +344,7 @@ fn walk(dir: &Path, store: &mut Ros2Store) -> Result<(), Ros2Error> {
             for file in files {
                 let file = file.map_err(|e| Ros2Error::Io(e.to_string()))?;
                 let fpath = file.path();
-                if fpath.extension().and_then(|e| e.to_str()) != Some("msg") {
+                if fpath.extension().and_then(|e| e.to_str()) != Some(dir_name) {
                     continue;
                 }
                 let Some(stem) = fpath.file_stem().and_then(|s| s.to_str()) else {
@@ -304,7 +352,12 @@ fn walk(dir: &Path, store: &mut Ros2Store) -> Result<(), Ros2Error> {
                 };
                 let text = std::fs::read_to_string(&fpath)
                     .map_err(|e| Ros2Error::Io(format!("{}: {e}", fpath.display())))?;
-                store.raw.entry(format!("{package}/{stem}")).or_insert(text);
+                let key = if dir_name == "msg" {
+                    format!("{package}/{stem}")
+                } else {
+                    format!("{package}/{dir_name}/{stem}")
+                };
+                store.raw.entry(key).or_insert(text);
             }
         } else {
             walk(&path, store)?;
@@ -529,6 +582,36 @@ pub struct Translation {
     pub record_idents: BTreeMap<String, String>,
 }
 
+/// A translated ROS 2 service: request and response message schemas/mappings.
+/// REQ: REQ-TOOL-087.
+#[derive(Debug, Clone)]
+pub struct ServiceTranslation {
+    /// ROS package.
+    pub package: String,
+    /// ROS service name.
+    pub service: String,
+    /// Request message translation.
+    pub request: Translation,
+    /// Response message translation.
+    pub response: Translation,
+}
+
+/// A translated ROS 2 action: goal, result, and feedback translations.
+/// REQ: REQ-TOOL-087.
+#[derive(Debug, Clone)]
+pub struct ActionTranslation {
+    /// ROS package.
+    pub package: String,
+    /// ROS action name.
+    pub action: String,
+    /// Goal message translation.
+    pub goal: Translation,
+    /// Result message translation.
+    pub result: Translation,
+    /// Feedback message translation.
+    pub feedback: Translation,
+}
+
 /// Translates one ROS message into a DRM schema and Rust mapping module.
 /// REQ: REQ-TOOL-087.
 ///
@@ -543,11 +626,23 @@ pub fn translate(
     let (package, message) = split_key(target);
     let top_key = format!("{package}/{message}");
     let top = store.message(&top_key)?;
+    let ros_type = format!("{package}/msg/{message}");
+    translate_message(store, package, message, &top, policy, &ros_type)
+}
 
+fn translate_message(
+    store: &Ros2Store,
+    package: String,
+    message: String,
+    top: &RosMessage,
+    policy: &BoundsPolicy,
+    ros_type: &str,
+) -> Result<Translation, Ros2Error> {
+    let top_key = format!("{package}/{message}");
     let mut records: Vec<(String, RosMessage)> = Vec::new();
     let mut done: BTreeSet<String> = BTreeSet::new();
     let mut visiting: Vec<String> = vec![top_key.clone()];
-    collect_records(store, &top, &mut records, &mut done, &mut visiting)?;
+    collect_records(store, top, &mut records, &mut done, &mut visiting)?;
 
     // Deterministic record identifiers, unique per file.
     let mut record_idents: BTreeMap<String, String> = BTreeMap::new();
@@ -615,14 +710,14 @@ pub fn translate(
     let topic_stem = snake(&message);
     let topic = format!("{package}/{topic_stem}");
     let rust_mapping = generate_rust_mapping(
-        &top,
+        top,
         &records,
         &record_idents,
         &topic_file,
         &layout,
         store,
         &topic,
-        &format!("{package}/msg/{message}"),
+        ros_type,
     )?;
 
     Ok(Translation {
@@ -636,6 +731,142 @@ pub fn translate(
         rust_mapping,
         record_idents,
     })
+}
+
+/// Translates a ROS 2 `.srv` definition (`request\n---\nresponse`) into two
+/// DRM topic translations (`pkg/<name>_request`, `pkg/<name>_response`).
+/// REQ: REQ-TOOL-087.
+///
+/// # Errors
+/// As [`translate`], plus malformed service sections.
+pub fn translate_service(
+    store: &Ros2Store,
+    target: &str,
+    policy: &BoundsPolicy,
+) -> Result<ServiceTranslation, Ros2Error> {
+    let (package, name) = split_interface_key(target, "srv");
+    let key = format!("{package}/srv/{name}");
+    let text = store
+        .raw
+        .get(&key)
+        .ok_or_else(|| Ros2Error::UnknownMessage(key.clone()))?;
+    let parts = split_sections(text, 2, &key)?;
+    let request_name = format!("{name}_Request");
+    let response_name = format!("{name}_Response");
+    let request_msg = parse_msg(&package, &request_name, &parts[0])?;
+    let response_msg = parse_msg(&package, &response_name, &parts[1])?;
+    let request = translate_message(
+        store,
+        package.clone(),
+        request_name.clone(),
+        &request_msg,
+        policy,
+        &format!("{package}/srv/{request_name}"),
+    )?;
+    let response = translate_message(
+        store,
+        package.clone(),
+        response_name.clone(),
+        &response_msg,
+        policy,
+        &format!("{package}/srv/{response_name}"),
+    )?;
+    Ok(ServiceTranslation {
+        package,
+        service: name,
+        request,
+        response,
+    })
+}
+
+/// Translates a ROS 2 `.action` definition (`goal\n---\nresult\n---\nfeedback`)
+/// into three DRM topic translations (`pkg/<name>_goal`, `_result`, `_feedback`).
+/// REQ: REQ-TOOL-087.
+///
+/// # Errors
+/// As [`translate`], plus malformed action sections.
+pub fn translate_action(
+    store: &Ros2Store,
+    target: &str,
+    policy: &BoundsPolicy,
+) -> Result<ActionTranslation, Ros2Error> {
+    let (package, name) = split_interface_key(target, "action");
+    let key = format!("{package}/action/{name}");
+    let text = store
+        .raw
+        .get(&key)
+        .ok_or_else(|| Ros2Error::UnknownMessage(key.clone()))?;
+    let parts = split_sections(text, 3, &key)?;
+    let goal_name = format!("{name}_Goal");
+    let result_name = format!("{name}_Result");
+    let feedback_name = format!("{name}_Feedback");
+    let goal_msg = parse_msg(&package, &goal_name, &parts[0])?;
+    let result_msg = parse_msg(&package, &result_name, &parts[1])?;
+    let feedback_msg = parse_msg(&package, &feedback_name, &parts[2])?;
+    let goal = translate_message(
+        store,
+        package.clone(),
+        goal_name.clone(),
+        &goal_msg,
+        policy,
+        &format!("{package}/action/{goal_name}"),
+    )?;
+    let result = translate_message(
+        store,
+        package.clone(),
+        result_name.clone(),
+        &result_msg,
+        policy,
+        &format!("{package}/action/{result_name}"),
+    )?;
+    let feedback = translate_message(
+        store,
+        package.clone(),
+        feedback_name.clone(),
+        &feedback_msg,
+        policy,
+        &format!("{package}/action/{feedback_name}"),
+    )?;
+    Ok(ActionTranslation {
+        package,
+        action: name,
+        goal,
+        result,
+        feedback,
+    })
+}
+
+fn split_interface_key(target: &str, kind: &str) -> (String, String) {
+    let parts: Vec<&str> = target.split('/').collect();
+    let strip = |s: &str| s.strip_suffix(&format!(".{kind}")).unwrap_or(s).to_string();
+    match parts.as_slice() {
+        [pkg, k, name] if *k == kind => ((*pkg).to_string(), strip(name)),
+        [pkg, name] => ((*pkg).to_string(), strip(name)),
+        _ => (String::new(), target.to_string()),
+    }
+}
+
+fn split_sections(text: &str, expected: usize, key: &str) -> Result<Vec<String>, Ros2Error> {
+    let mut parts = vec![String::new()];
+    for line in text.lines() {
+        if strip_comment(line).trim() == "---" {
+            parts.push(String::new());
+        } else if let Some(last) = parts.last_mut() {
+            last.push_str(line);
+            last.push('\n');
+        }
+    }
+    if parts.len() != expected {
+        return Err(Ros2Error::Parse {
+            message: key.to_string(),
+            line: 0,
+            reason: format!(
+                "expected {expected} sections separated by `---`, found {}",
+                parts.len()
+            ),
+        });
+    }
+    Ok(parts)
 }
 
 fn collect_records(
