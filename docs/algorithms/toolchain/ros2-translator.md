@@ -42,6 +42,7 @@ struct Translation { topic, topic_stem, package, message, schema,
 | `T[<=N]` | `T[<=N]` (or `Rec[<=N]` / `string[M][<=N]`) |
 | `T[]` | `T[P.array_bound]`; `uint8[]`/`byte[]` → `bytes[<=P.bytes_bound]`; `Msg[]` → `Rec[<=P.record_array_bound]`; `string[]` → `string[P.string_array_elem][<=P.string_array_count]` |
 | constants (`TYPE NAME=VALUE`) | dropped (not wire fields) |
+| field default values (`TYPE name VALUE`, Jazzy syntax) | field kept; default value ignored on the wire (`#`/`=` inside quoted defaults safe) |
 | field-less message (`std_msgs/Empty`) | `@history: latest` (an attribute makes the topic legal) |
 
 Defaults: `string_bound=64`, `string_array_elem=64`, `string_array_count=64`,
@@ -106,5 +107,6 @@ any failed. Explicit targets fail on the first error.
 | `path_cdr_reads_as_native_drm_fields` | nested record array (`PoseStamped[]` → `Pose` → `Point`/`Quaternion`) |
 | `laser_scan_and_image_translate` | policy bounds applied (`f32[<=N]`, `bytes[<=N]`) |
 | `wide_string_and_time_alias_translate` | `wstring` UTF-16 CDR → canonical UTF-8, legacy `time`/`duration` aliases |
+| `field_default_values_parse_as_fields` | Jazzy default values (including quoted `#`/`=`) kept as fields |
 | `load_dir_scans_message_tree` | `<pkg>/msg/*.msg` discovery |
 | `drm-cli ros2::import_writes_schema_and_mapping` | CLI writes `.drm` + mapping files |

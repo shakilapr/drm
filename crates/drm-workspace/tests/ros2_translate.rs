@@ -86,6 +86,11 @@ mod ros2_translate {
                 "wstring<=32 label\nwstring[] names\ntime stamp\nduration period\n",
             ),
             ("bad_msgs", "BadBound", "string<=abc label\n"),
+            (
+                "demo_msgs",
+                "Defaults",
+                "uint8 x 42\nstring name \"a#b=c\"\nint32[] samples [-200, -100, 0, 100, 200]\n",
+            ),
             ("loop_msgs", "A", "loop_msgs/B b\n"),
             ("loop_msgs", "B", "loop_msgs/A a\n"),
             ("bad_msgs", "Multi", "float64[2][3] m\n"),
@@ -242,6 +247,35 @@ fn main() {{
     assert!(dst.windows(6).any(|win| win == "héllo".as_bytes()));
 "#;
         compile_and_run(&root, &target, &mapping, body, "wide");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// REQ: REQ-TOOL-087 — field default values (Jazzy `.msg` syntax) are not
+    /// wire fields but must not drop the field when a string default contains
+    /// `=`.
+    #[test]
+    fn field_default_values_parse_as_fields() {
+        let store = fixture_store();
+        let tr = translate(&store, "demo_msgs/Defaults", &BoundsPolicy::default())
+            .unwrap_or_else(|e| unreachable!("translate: {e}"));
+        assert!(tr.schema.contains("x: u8"), "{}", tr.schema);
+        assert!(tr.schema.contains("name: string[64]"), "{}", tr.schema);
+        assert!(tr.schema.contains("samples: i32[<=64]"), "{}", tr.schema);
+        let root = scratch("defaults");
+        let (target, mapping) = generate(&tr, &root);
+        let body = r#"
+    let mut w = W::new();
+    w.u8(7);
+    w.string("hi");
+    w.u32(2);
+    w.i32(1);
+    w.i32(2);
+    let mut dst = [0u8; mapping::SAMPLE_MAX];
+    let n = mapping::cdr_to_drm(&w.b, &mut dst).expect("cdr_to_drm");
+    let decoded = topic::decode(&dst[..n]).expect("decode");
+    assert_eq!(decoded.x, 7);
+"#;
+        compile_and_run(&root, &target, &mapping, body, "defaults");
         let _ = fs::remove_dir_all(&root);
     }
 

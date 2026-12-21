@@ -338,7 +338,7 @@ pub fn parse_msg(package: &str, name: &str, text: &str) -> Result<RosMessage, Ro
     let mut fields = Vec::new();
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
-        let line = raw_line.split('#').next().unwrap_or("").trim();
+        let line = strip_comment(raw_line).trim();
         if line.is_empty() {
             continue;
         }
@@ -349,7 +349,13 @@ pub fn parse_msg(package: &str, name: &str, text: &str) -> Result<RosMessage, Ro
             continue;
         };
         let rest: Vec<&str> = parts.collect();
-        if rest.iter().any(|p| p.contains('=')) {
+        // Constants (`TYPE NAME=VALUE` / `TYPE NAME = VALUE`) are not wire
+        // fields; a field default value may legitimately contain `=` inside a
+        // quoted string, so only the name token / an immediate `=` marks a
+        // constant.
+        let is_constant = rest.first().is_some_and(|n| n.contains('='))
+            || rest.get(1).is_some_and(|t| t.starts_with('='));
+        if is_constant {
             continue;
         }
         let Some(field_name) = rest.first().copied() else {
@@ -377,6 +383,24 @@ pub fn parse_msg(package: &str, name: &str, text: &str) -> Result<RosMessage, Ro
         name: name.to_string(),
         fields,
     })
+}
+
+/// Strips a `#` comment that is outside single/double quotes (default string
+/// values may contain `#`). REQ: REQ-TOOL-087.
+fn strip_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    for (i, ch) in line.char_indices() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch == '#' {
+            return &line[..i];
+        }
+    }
+    line
 }
 
 fn parse_type(tok: &str, current_package: &str) -> Result<RosType, Ros2Error> {
