@@ -251,6 +251,19 @@ fn main() {{
             srv.response.schema
         );
         assert!(srv.request.rust_mapping.contains("cdr_to_drm"));
+        // Generated codecs for service/action parts compile with the mapping.
+        for (tag, part) in [("srv-req", &srv.request), ("srv-resp", &srv.response)] {
+            let root = scratch(tag);
+            let (target, mapping) = generate(part, &root);
+            compile_and_run(
+                &root,
+                &target,
+                &mapping,
+                "    let _ = topic::decode(&[]);\n",
+                tag,
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
 
         let act = translate_action(&store, "nav_msgs/action/Navigate", &BoundsPolicy::default())
             .unwrap_or_else(|e| unreachable!("action: {e}"));
@@ -262,6 +275,22 @@ fn main() {{
             "{}",
             act.feedback.schema
         );
+        for (tag, part) in [
+            ("act-goal", &act.goal),
+            ("act-result", &act.result),
+            ("act-feedback", &act.feedback),
+        ] {
+            let root = scratch(tag);
+            let (target, mapping) = generate(part, &root);
+            compile_and_run(
+                &root,
+                &target,
+                &mapping,
+                "    let _ = topic::decode(&[]);\n",
+                tag,
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
 
         // Wrong section count is an explicit parse error.
         store.insert_service("nav_msgs", "Broken", "uint8 a\n");
