@@ -444,6 +444,7 @@ Append-only group over the attached data path (three topics per endpoint:
 | `drm_rpc_client_open` / `drm_rpc_client_close` | Opens request/cancel publishers + event consumer; correlation session identity; null handle rules as other groups |
 | `drm_rpc_call` | Submit request, pump event stream, return terminal payload; optional co-located server pointer advances a server during the call; `timeout_ns == 0` = no deadline; small response buffer ⇒ `DRM_ERR_INVALID_ARG` with needed length in `*out_len` |
 | `drm_rpc_server_open` / `drm_rpc_server_step` / `drm_rpc_server_close` | Opens request/cancel consumers + event publisher for one client id; C unary handler callback returns terminal status/payload; `step` runs one reactor + bounded worker iteration |
+| `drm_rpc_server_open_action` | Action server: `phase_count` `1..=8` declared phases, one per worker step; C phase callback advances owned action state; cancellation observed at phase boundaries; final state is the terminal payload |
 
-Test: `rpc_abi_service_round_trip` (`crates/drm-ffi/tests/rpc_abi.rs`) and
+Test: `rpc_abi_service_round_trip`, `rpc_abi_action_phases_round_trip` (`crates/drm-ffi/tests/rpc_abi.rs`) and
 `attached_channel_is_an_rpc_topic` (`crates/drm-rpc/tests/attached_transport.rs`).

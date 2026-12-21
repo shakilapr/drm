@@ -98,10 +98,11 @@ Chosen: **Option A**.
 - Implemented: transport-generic engine (`RpcTopic` over `Channel`,
   `AttachedChannel`, `OwnedAttachedTopic`), unary C ABI
   (`drm_rpc_client_open`/`_call`/`_close`, `drm_rpc_server_open`/`_step`/`_close`
-  in `drm.h`), and attached-transport proof (`attached_transport`,
-  `rpc_abi_service_round_trip`).
-- Open: C ABI action phase callbacks, ROS bridge service/action mapping, and a
-  ROS-host end-to-end service/action test.
+  in `drm.h`), action server (`drm_rpc_server_open_action` + phase callback),
+  and attached-transport proof (`attached_transport`,
+  `rpc_abi_service_round_trip`, `rpc_abi_action_phases_round_trip`).
+- Open: ROS bridge service/action mapping and a ROS-host end-to-end
+  service/action test.
 
 ## Confirmation
 

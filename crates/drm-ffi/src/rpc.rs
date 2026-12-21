@@ -8,6 +8,7 @@
 //! REQ: REQ-OPS-010, REQ-OPS-011, REQ-OPS-012, REQ-OPS-022, REQ-OPS-024,
 //! REQ-CORE-107.
 
+use core::cell::Cell;
 use core::ffi::{CStr, c_char, c_void};
 use core::ptr;
 
@@ -15,6 +16,7 @@ use drm_core::channel::ccb::Expectation;
 use drm_core::channel::lifecycle::{LayoutSpec, consumer_open, publisher_open};
 use drm_core::channel::owned::OwnedAttachedTopic;
 use drm_core::shm::{FlockBackend, LockPaths, PosixShm, SegmentName};
+use drm_rpc::action::{ActionContext, ActionState, Phase};
 use drm_rpc::client::{CallConfig, RpcClient};
 use drm_rpc::server::{ClientLink, RpcServer, UnaryService};
 use drm_rpc::{RpcError, RpcTopic};
@@ -72,29 +74,94 @@ pub type drm_rpc_handler_fn = Option<
     ) -> drm_status,
 >;
 
+/// C action phase callback: advances the owned action state in place
+/// (`state_len` in/out, capacity `state_cap`), returns a `drm_status` code.
+/// REQ: REQ-OPS-010, REQ-OPS-011.
+pub type drm_rpc_action_phase_fn = Option<
+    unsafe extern "C" fn(
+        user: *mut c_void,
+        phase_index: u32,
+        state: *mut u8,
+        state_len: *mut usize,
+        state_cap: usize,
+        cancel_requested: u8,
+    ) -> drm_status,
+>;
+
 struct ClientBox {
     client: RpcClient<'static>,
 }
 
 struct ServerBox {
     server: RpcServer<'static, CService>,
+    action_ctx: Option<Box<ActionCallback>>,
+}
+
+struct ActionCallback {
+    phase: unsafe extern "C" fn(*mut c_void, u32, *mut u8, *mut usize, usize, u8) -> i32,
+    user: *mut c_void,
+}
+
+thread_local! {
+    static ACTIVE_ACTION: Cell<*mut ActionCallback> = const { Cell::new(core::ptr::null_mut()) };
+}
+
+enum ServiceImpl {
+    Unary {
+        handler:
+            unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut u8, usize, *mut usize) -> i32,
+        user: *mut c_void,
+        resp_cap: usize,
+    },
+    Action {
+        phase_count: usize,
+    },
 }
 
 struct CService {
-    handler: unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut u8, usize, *mut usize) -> i32,
-    user: *mut c_void,
-    resp_cap: usize,
+    imp: ServiceImpl,
+}
+
+impl CService {
+    fn unary(
+        handler: unsafe extern "C" fn(
+            *mut c_void,
+            *const u8,
+            usize,
+            *mut u8,
+            usize,
+            *mut usize,
+        ) -> i32,
+        user: *mut c_void,
+        resp_cap: usize,
+    ) -> Self {
+        Self {
+            imp: ServiceImpl::Unary {
+                handler,
+                user,
+                resp_cap,
+            },
+        }
+    }
 }
 
 impl UnaryService for CService {
     fn handle(&mut self, request: &[u8]) -> (Status, Vec<u8>) {
-        let mut resp = vec![0_u8; self.resp_cap];
+        let ServiceImpl::Unary {
+            handler,
+            user,
+            resp_cap,
+        } = &self.imp
+        else {
+            return (Status::Ok, Vec::new());
+        };
+        let mut resp = vec![0_u8; *resp_cap];
         let mut out_len = 0_usize;
         // SAFETY: `handler` is a caller-supplied C function pointer; buffers are
         // valid for their lengths; `user` is the caller's opaque context.
         let code = unsafe {
-            (self.handler)(
-                self.user,
+            (*handler)(
+                *user,
                 request.as_ptr(),
                 request.len(),
                 resp.as_mut_ptr(),
@@ -110,7 +177,111 @@ impl UnaryService for CService {
         resp.truncate(used);
         (Status::Ok, resp)
     }
+
+    fn action(&self, _request: &[u8]) -> Option<&'static [Phase]> {
+        match self.imp {
+            ServiceImpl::Action { phase_count } => Some(&ACTION_PHASES[..phase_count]),
+            ServiceImpl::Unary { .. } => None,
+        }
+    }
+
+    fn finish(&self, state: &ActionState) -> Vec<u8> {
+        state.scratch().to_vec()
+    }
 }
+
+const ACTION_STATE_CAP: usize = 65_536;
+
+fn run_action_phase(idx: usize, state: &mut ActionState, ctx: &ActionContext) -> Status {
+    let ptr = ACTIVE_ACTION.with(Cell::get);
+    if ptr.is_null() {
+        return Status::InvalidData;
+    }
+    // SAFETY: the pointer is set by `advance_server` for the duration of the
+    // worker step on this thread and points to a live ActionCallback.
+    let cb = unsafe { &*ptr };
+    let mut buf = vec![0_u8; ACTION_STATE_CAP];
+    let mut len = state.scratch().len().min(ACTION_STATE_CAP);
+    buf[..len].copy_from_slice(&state.scratch()[..len]);
+    let cancel = u8::from(ctx.cancelled());
+    // SAFETY: callback pointer/user supplied by caller; buffers valid.
+    let code = unsafe {
+        (cb.phase)(
+            cb.user,
+            u32::try_from(idx).unwrap_or(u32::MAX),
+            buf.as_mut_ptr(),
+            &raw mut len,
+            buf.len(),
+            cancel,
+        )
+    };
+    let status = Status::from_code(code).unwrap_or(Status::InvalidData);
+    let used = len.min(ACTION_STATE_CAP);
+    let scratch = state.scratch_mut();
+    scratch.clear();
+    scratch.extend_from_slice(&buf[..used]);
+    status
+}
+
+fn ph0(s: &mut ActionState, c: &ActionContext) -> Status {
+    run_action_phase(0, s, c)
+}
+fn ph1(s: &mut ActionState, c: &ActionContext) -> Status {
+    run_action_phase(1, s, c)
+}
+fn ph2(s: &mut ActionState, c: &ActionContext) -> Status {
+    run_action_phase(2, s, c)
+}
+fn ph3(s: &mut ActionState, c: &ActionContext) -> Status {
+    run_action_phase(3, s, c)
+}
+fn ph4(s: &mut ActionState, c: &ActionContext) -> Status {
+    run_action_phase(4, s, c)
+}
+fn ph5(s: &mut ActionState, c: &ActionContext) -> Status {
+    run_action_phase(5, s, c)
+}
+fn ph6(s: &mut ActionState, c: &ActionContext) -> Status {
+    run_action_phase(6, s, c)
+}
+fn ph7(s: &mut ActionState, c: &ActionContext) -> Status {
+    run_action_phase(7, s, c)
+}
+
+static ACTION_PHASES: [Phase; 8] = [
+    Phase {
+        expected_max_duration_ns: 0,
+        execute: ph0,
+    },
+    Phase {
+        expected_max_duration_ns: 0,
+        execute: ph1,
+    },
+    Phase {
+        expected_max_duration_ns: 0,
+        execute: ph2,
+    },
+    Phase {
+        expected_max_duration_ns: 0,
+        execute: ph3,
+    },
+    Phase {
+        expected_max_duration_ns: 0,
+        execute: ph4,
+    },
+    Phase {
+        expected_max_duration_ns: 0,
+        execute: ph5,
+    },
+    Phase {
+        expected_max_duration_ns: 0,
+        execute: ph6,
+    },
+    Phase {
+        expected_max_duration_ns: 0,
+        execute: ph7,
+    },
+];
 
 /// Reads a NUL-terminated C string as UTF-8.
 ///
@@ -366,8 +537,7 @@ pub unsafe extern "C" fn drm_rpc_call(
         }
         // SAFETY: caller contract — live server handle when non-null.
         let sb = unsafe { &mut *server.cast::<ServerBox>() };
-        sb.server.serve_step(now_ns)?;
-        let _ = sb.server.run_workers();
+        let _ = advance_server(sb, now_ns)?;
         Ok(())
     };
     match boxed.client.call(request, cfg, &mut pump_server) {
@@ -442,20 +612,114 @@ pub unsafe extern "C" fn drm_rpc_server_open(
     let Some(handler) = handler else {
         return Status::InvalidArg.code();
     };
+    let service = CService::unary(handler, user, resp_cap);
+    let max_operations = usize::try_from(max_operations).unwrap_or(0);
+    let server = match RpcServer::with_random_session(service, vec![link], max_operations) {
+        Ok(s) => s,
+        Err(e) => return rpc_status(&e).code(),
+    };
+    let boxed = Box::new(ServerBox {
+        server,
+        action_ctx: None,
+    });
+    // SAFETY: `out` non-null.
+    unsafe { ptr::write(out, Box::into_raw(boxed).cast::<drm_rpc_server>()) };
+    Status::Ok.code()
+}
+
+/// Opens an RPC action server for one client: same topics as
+/// [`drm_rpc_server_open`], but each request runs `phase_count` declared phases
+/// (`1..=8`), one per worker step; cancellation is observed at phase
+/// boundaries. The phase callback advances the owned action state, and the
+/// final state bytes become the terminal payload.
+/// REQ: REQ-OPS-010, REQ-OPS-011.
+///
+/// # Safety
+/// As [`drm_rpc_server_open`]; `phase` is null or a valid callback.
+#[must_use]
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn drm_rpc_server_open_action(
+    request: *const drm_rpc_topic_config,
+    cancel: *const drm_rpc_topic_config,
+    event: *const drm_rpc_topic_config,
+    client_id: u32,
+    max_operations: u32,
+    phase_count: u32,
+    phase: drm_rpc_action_phase_fn,
+    user: *mut c_void,
+    out: *mut *mut drm_rpc_server,
+) -> drm_status {
+    if request.is_null()
+        || cancel.is_null()
+        || event.is_null()
+        || out.is_null()
+        || phase.is_none()
+        || !(1..=8).contains(&phase_count)
+    {
+        return Status::InvalidArg.code();
+    }
+    // SAFETY: caller contract — writable.
+    unsafe { ptr::write(out, ptr::null_mut()) };
+    // SAFETY: caller contract — readable config structs.
+    let (request, cancel, event) = unsafe { (&*request, &*cancel, &*event) };
+    let req_topic = match unsafe { open_consumer(request) } {
+        Ok(t) => Box::new(t) as Box<dyn RpcTopic>,
+        Err(s) => return s.code(),
+    };
+    let cancel_topic = match unsafe { open_consumer(cancel) } {
+        Ok(t) => Box::new(t) as Box<dyn RpcTopic>,
+        Err(s) => return s.code(),
+    };
+    let event_topic = match unsafe { open_publisher(event) } {
+        Ok(t) => Box::new(t) as Box<dyn RpcTopic>,
+        Err(s) => return s.code(),
+    };
+    let link = match ClientLink::new(client_id, req_topic, cancel_topic, event_topic) {
+        Ok(l) => l,
+        Err(s) => return s.code(),
+    };
+    let Some(phase) = phase else {
+        return Status::InvalidArg.code();
+    };
     let service = CService {
-        handler,
-        user,
-        resp_cap,
+        imp: ServiceImpl::Action {
+            phase_count: usize::try_from(phase_count).unwrap_or(0),
+        },
     };
     let max_operations = usize::try_from(max_operations).unwrap_or(0);
     let server = match RpcServer::with_random_session(service, vec![link], max_operations) {
         Ok(s) => s,
         Err(e) => return rpc_status(&e).code(),
     };
-    let boxed = Box::new(ServerBox { server });
+    let boxed = Box::new(ServerBox {
+        server,
+        action_ctx: Some(Box::new(ActionCallback { phase, user })),
+    });
     // SAFETY: `out` non-null.
     unsafe { ptr::write(out, Box::into_raw(boxed).cast::<drm_rpc_server>()) };
     Status::Ok.code()
+}
+
+fn advance_server(boxed: &mut ServerBox, now_ns: u64) -> Result<u32, RpcError> {
+    let previous = ACTIVE_ACTION.with(|c| {
+        let prev = c.get();
+        c.set(
+            boxed
+                .action_ctx
+                .as_deref()
+                .map_or(core::ptr::null_mut(), |ctx| {
+                    std::ptr::from_ref::<ActionCallback>(ctx).cast_mut()
+                }),
+        );
+        prev
+    });
+    let result = boxed.server.serve_step(now_ns).map(|()| {
+        let ran = boxed.server.run_workers();
+        u32::try_from(ran).unwrap_or(u32::MAX)
+    });
+    ACTIVE_ACTION.with(|c| c.set(previous));
+    result
 }
 
 /// Advances the server by one reactor/worker step; `out_ran` (optional)
@@ -476,12 +740,11 @@ pub unsafe extern "C" fn drm_rpc_server_step(
     }
     // SAFETY: live handle.
     let boxed = unsafe { &mut *handle.cast::<ServerBox>() };
-    match boxed.server.serve_step(now_ns) {
-        Ok(()) => {
-            let ran = boxed.server.run_workers();
+    match advance_server(boxed, now_ns) {
+        Ok(ran) => {
             if !out_ran.is_null() {
                 // SAFETY: caller contract — writable.
-                unsafe { ptr::write(out_ran, u32::try_from(ran).unwrap_or(u32::MAX)) };
+                unsafe { ptr::write(out_ran, ran) };
             }
             Status::Ok.code()
         }

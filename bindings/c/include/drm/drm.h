@@ -254,6 +254,12 @@ typedef struct drm_rpc_topic_config {
 typedef drm_status (*drm_rpc_handler_fn)(void *user, const uint8_t *req, size_t req_len,
                                          uint8_t *resp, size_t resp_cap, size_t *out_len);
 
+/* Action phase callback: advances owned action state in place (`state_len`
+ * in/out, capacity `state_cap`), returns a drm_status code. */
+typedef drm_status (*drm_rpc_action_phase_fn)(void *user, uint32_t phase_index, uint8_t *state,
+                                              size_t *state_len, size_t state_cap,
+                                              uint8_t cancel_requested);
+
 drm_status drm_rpc_client_open(const drm_rpc_topic_config *request,
                                const drm_rpc_topic_config *cancel,
                                const drm_rpc_topic_config *event, uint32_t client_id,
@@ -270,6 +276,12 @@ drm_status drm_rpc_server_open(const drm_rpc_topic_config *request,
                                const drm_rpc_topic_config *event, uint32_t client_id,
                                uint32_t max_operations, drm_rpc_handler_fn handler, void *user,
                                drm_rpc_server **out);
+drm_status drm_rpc_server_open_action(const drm_rpc_topic_config *request,
+                                      const drm_rpc_topic_config *cancel,
+                                      const drm_rpc_topic_config *event, uint32_t client_id,
+                                      uint32_t max_operations, uint32_t phase_count,
+                                      drm_rpc_action_phase_fn phase, void *user,
+                                      drm_rpc_server **out);
 drm_status drm_rpc_server_step(drm_rpc_server *handle, uint64_t now_ns, uint32_t *out_ran);
 drm_status drm_rpc_server_close(drm_rpc_server *handle);
 

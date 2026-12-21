@@ -140,7 +140,7 @@ fn attached_concurrent_borrows_and_record_reuse() {
                         checked += 1;
                     }
                     Ok(None) => thread::yield_now(),
-                    Err(Status::Busy) => thread::yield_now(),
+                    Err(Status::Busy | Status::Retry) => thread::yield_now(),
                     Err(e) => return Err(format!("borrow error: {e:?}")),
                 }
             }
