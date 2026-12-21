@@ -670,6 +670,86 @@ fn action_runs_all_phases() {
     );
 }
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+static RETRY_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+fn retrying_phase(s: &mut ActionState, _c: &ActionContext) -> Status {
+    let n = RETRY_CALLS.fetch_add(1, Ordering::SeqCst);
+    let scratch = s.scratch_mut();
+    scratch.clear();
+    if n == 0 {
+        scratch.extend_from_slice(b"deferred");
+        Status::Retry
+    } else {
+        scratch.extend_from_slice(b"done");
+        Status::Ok
+    }
+}
+
+static RETRY_PHASES: [Phase; 1] = [Phase {
+    expected_max_duration_ns: 0,
+    execute: retrying_phase,
+}];
+
+struct RetryAction;
+
+impl UnaryService for RetryAction {
+    fn handle(&mut self, request: &[u8]) -> (Status, Vec<u8>) {
+        (Status::Ok, request.to_vec())
+    }
+    fn action(&self, _request: &[u8]) -> Option<&'static [Phase]> {
+        Some(&RETRY_PHASES)
+    }
+    fn progress(&self, state: &ActionState) -> Vec<u8> {
+        state.scratch().to_vec()
+    }
+    fn finish(&self, state: &ActionState) -> Vec<u8> {
+        state.scratch().to_vec()
+    }
+}
+
+/// REQ: REQ-OPS-010, REQ-OPS-022 — a phase returning `Status::Retry` emits
+/// advisory progress without advancing; the same phase runs again and its
+/// eventual completion becomes the terminal.
+#[test]
+fn phase_retry_emits_progress_without_advancing() {
+    RETRY_CALLS.store(0, Ordering::SeqCst);
+    let request = topic();
+    let cancel = topic();
+    let event = topic();
+    let mut client = RpcClient::new_channels(0, 1, &request, &cancel, &event, 4)
+        .unwrap_or_else(|e| unreachable!("client: {e:?}"));
+    let mut server = RpcServer::new(
+        0x22,
+        RetryAction,
+        vec![
+            ClientLink::new_channels(0, &request, &cancel, &event)
+                .unwrap_or_else(|e| unreachable!("link: {e:?}")),
+        ],
+        4,
+    )
+    .unwrap_or_else(|e| unreachable!("server: {e:?}"));
+    let cfg = CallConfig {
+        timeout_ns: None,
+        now_ns: 0,
+        max_iterations: 16,
+    };
+    let mut pump = || {
+        server.serve_step(0)?;
+        server.run_workers();
+        Ok(())
+    };
+    let mut seen = Vec::new();
+    let reply = client
+        .call_with_progress(b"in", cfg, &mut pump, |p| seen.push(p.to_vec()))
+        .unwrap_or_else(|e| unreachable!("call: {e:?}"));
+    assert_eq!(reply, b"done");
+    assert_eq!(seen.first().map(Vec::as_slice), Some(&b"deferred"[..]));
+    assert_eq!(server.served(), 1);
+    assert!(RETRY_CALLS.load(Ordering::SeqCst) >= 2, "phase re-invoked");
+}
+
 /// REQ: REQ-OPS-011 — I-RPC2/I-RPC8: cancelling after `k` completed phases
 /// (`k` ∈ 0..4) is observed exactly at the next phase boundary; no further
 /// phase executes and the terminal is `Terminal(Cancelled)`.

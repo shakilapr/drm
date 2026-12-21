@@ -113,6 +113,9 @@ pub struct Phase {
 pub enum ActionStep {
     /// A phase executed; more phases remain (emit `Progress`).
     Progress,
+    /// A phase yielded advisory progress but is not complete (`Status::Retry`):
+    /// emit `Progress` and re-invoke the same phase on a later worker step.
+    Pending,
     /// The action completed naturally.
     Done(Outcome, Status),
     /// Cancellation was observed at a phase boundary (`I-RPC2`).
@@ -168,9 +171,10 @@ impl ActionExec {
         &self.state
     }
 
-    /// Executes at most one phase. Cancellation is checked before the phase and
-    /// again after it, so no new phase starts once the token is observed
-    /// (`I-RPC2`).
+    /// Executes at most one phase. A `Status::Retry` return yields
+    /// [`ActionStep::Pending`] (progress without advancing; ADR 0010).
+    /// Cancellation is checked before the phase and again after it, so no new
+    /// phase starts once the token is observed (`I-RPC2`).
     /// REQ: REQ-OPS-010, REQ-OPS-011.
     pub fn step(&mut self, ctx: &ActionContext) -> ActionStep {
         if ctx.cancelled() {
@@ -182,10 +186,13 @@ impl ActionExec {
         };
         let status = (phase.execute)(&mut self.state, ctx);
         self.state.set_status(status);
-        self.next_phase += 1;
         if ctx.cancelled() {
             return ActionStep::Cancelled;
         }
+        if status == Status::Retry {
+            return ActionStep::Pending;
+        }
+        self.next_phase += 1;
         if self.next_phase >= self.phases.len() {
             ActionStep::Done(outcome_from(status), status)
         } else {

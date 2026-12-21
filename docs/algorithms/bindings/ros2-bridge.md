@@ -44,9 +44,11 @@ a DRM RPC action server whose two phases send the ROS goal through
 currently advisory-only (not forwarded). `ract:ros:<action>@<type>=...` is the
 reverse: the bridge runs an `rcl_action_server_t` and forwards each ROS goal to
 a DRM RPC action server through `drm_rpc_call`, returning the terminal result.
-Goal/result work, and DRM action progress payloads are forwarded as ROS
-feedback on the `ract:` path (via `drm_rpc_call_progress`). Forward-direction
-feedback (`act:`) and cancel forwarding remain open.
+Goal/result work in both directions, and action feedback is forwarded both
+ways: DRM progress payloads become ROS feedback on `ract:` (via
+`drm_rpc_call_progress`), and ROS feedback becomes DRM progress on `act:` by
+retrying the bridge phase with `Status::Retry` (ADR 0010). Cancel forwarding
+remains open. `act:` serializes one active goal per mapping.
 
 ## Invariants
 

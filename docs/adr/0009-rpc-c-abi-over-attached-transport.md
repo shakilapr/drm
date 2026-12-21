@@ -110,7 +110,10 @@ Chosen: **Option A**.
   carry action state bytes.
 - DRM action progress payloads now forward to ROS action feedback on the
   ROS→DRM path via `drm_rpc_call_progress` (`ros_rpc_action_probe.sh`).
-- Open: DRM→ROS action feedback and cancel forwarding in both directions.
+- Action feedback forwards in both directions: ROS feedback → DRM progress on
+  `act:` (via `Status::Retry`, ADR 0010) and DRM progress → ROS feedback on
+  `ract:` (via `drm_rpc_call_progress`).
+- Open: action cancel forwarding in both directions.
 
 ## Confirmation
 

@@ -19,14 +19,24 @@ static int unhex(const char *hex, uint8_t *out, size_t cap, size_t *out_len) {
     return 1;
 }
 
+static void on_progress(void *user, const uint8_t *payload, size_t len) {
+    (void)user;
+    printf("PROGRESS:");
+    for (size_t i = 0; i < len; ++i)
+        printf("%02x", payload[i]);
+    printf("\n");
+    fflush(stdout);
+}
+
 int main(int argc, char **argv) {
-    if (argc != 11) {
+    if (argc != 11 && argc != 12) {
         fprintf(stderr,
                 "usage: %s <lock_dir> <deployment_id> <schema_hex> <layout_hex> <cap> <depth> "
-                "<pool> <align> <client_id> <req_hex>\n",
+                "<pool> <align> <client_id> <req_hex> [progress]\n",
                 argv[0]);
         return 2;
     }
+    const int want_progress = argc == 12 && strcmp(argv[11], "progress") == 0;
     const char *lock_dir = argv[1];
     const char *dep = argv[2];
     const char *schema_hex = argv[3];
@@ -78,8 +88,13 @@ int main(int argc, char **argv) {
     }
     uint8_t resp[2048];
     size_t out_len = 0;
-    st = drm_rpc_call(client, NULL, req, req_len, resp, sizeof resp, &out_len, 3000000000ULL, 1,
-                      500000);
+    if (want_progress) {
+        st = drm_rpc_call_progress(client, NULL, req, req_len, resp, sizeof resp, &out_len,
+                                   3000000000ULL, 1, 500000, on_progress, NULL);
+    } else {
+        st = drm_rpc_call(client, NULL, req, req_len, resp, sizeof resp, &out_len, 3000000000ULL,
+                          1, 500000);
+    }
     if (st != DRM_OK) {
         fprintf(stderr, "call -> %d\n", st);
         drm_rpc_client_close(client);

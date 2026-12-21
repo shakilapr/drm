@@ -481,7 +481,7 @@ impl<'a, S: UnaryService> RpcServer<'a, S> {
                 self.commit_to(op.client_id, ev);
                 self.served = self.served.saturating_add(1);
             }
-            ActionStep::Progress => {
+            ActionStep::Progress | ActionStep::Pending => {
                 let payload = self.service.progress(exec.state());
                 let ev = self.event(op.cid, EventKind::Progress, Status::Ok, payload);
                 self.commit_to(op.client_id, ev);

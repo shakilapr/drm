@@ -42,6 +42,8 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <array>
+#include <deque>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -718,8 +720,11 @@ struct ActionChannel {
 };
 
 struct ActionBridge {
+    using GoalUUID = std::array<uint8_t, 16>;
     struct Pending {
         rclcpp_action::GenericClientGoalHandle::SharedPtr handle;
+        GoalUUID goal_id{};
+        std::shared_future<rclcpp_action::GenericClientGoalHandle::WrappedResult> result;
     };
     rclcpp::Node::SharedPtr node;
     rclcpp_action::GenericClient::SharedPtr client;
@@ -727,11 +732,15 @@ struct ActionBridge {
     std::shared_ptr<rcpputils::SharedLibrary> intro_lib;
     const rosidl_message_type_support_t *goal_ts = nullptr;
     const rosidl_message_type_support_t *result_ts = nullptr;
+    const rosidl_message_type_support_t *feedback_ts = nullptr;
     const rosidl_typesupport_introspection_cpp::MessageMembers *goal_members = nullptr;
     const rosidl_typesupport_introspection_cpp::MessageMembers *result_members = nullptr;
     std::map<uint64_t, Pending> pending;
+    std::map<GoalUUID, std::deque<std::vector<uint8_t>>> feedback_by_goal;
     uint64_t next_id = 1;
-    uint64_t timeout_ms = 3000;
+    uint64_t active_id = 0;
+    bool has_active = false;
+    uint64_t timeout_ms = 10000;
 
     static const rosidl_message_type_support_t *load_ts(
         const std::string &lib_type, const std::string &symbol,
@@ -758,6 +767,10 @@ struct ActionBridge {
                 type,
                 "rosidl_typesupport_cpp__get_message_type_support_handle__" + prefix + "_Result",
                 "rosidl_typesupport_cpp", cpp_lib);
+            feedback_ts = load_ts(
+                type,
+                "rosidl_typesupport_cpp__get_message_type_support_handle__" + prefix + "_Feedback",
+                "rosidl_typesupport_cpp", cpp_lib);
             intro_lib = rclcpp::get_typesupport_library(type, "rosidl_typesupport_introspection_cpp");
             const auto *goal_intro = load_ts(
                 type,
@@ -782,7 +795,7 @@ struct ActionBridge {
             return false;
         }
         return client != nullptr && goal_ts != nullptr && result_ts != nullptr &&
-               goal_members != nullptr && result_members != nullptr;
+               feedback_ts != nullptr && goal_members != nullptr && result_members != nullptr;
     }
 
     drm_status phase(uint32_t index, uint8_t *state, size_t *state_len, size_t cap) {
@@ -800,7 +813,22 @@ struct ActionBridge {
                 ::operator delete(goal_msg);
                 return DRM_ERR_INVALID_DATA;
             }
-            auto future = client->async_send_goal(goal_msg, goal_members->size_of_);
+            rclcpp_action::GenericClient::SendGoalOptions options;
+            options.feedback_callback =
+                [this](rclcpp_action::GenericClientGoalHandle::SharedPtr h, const void *fb) {
+                    if (h == nullptr || fb == nullptr || feedback_ts == nullptr)
+                        return;
+                    rcutils_allocator_t a = rcutils_get_default_allocator();
+                    rmw_serialized_message_t sm = rmw_get_zero_initialized_serialized_message();
+                    if (rmw_serialized_message_init(&sm, 0, &a) != RMW_RET_OK)
+                        return;
+                    if (rmw_serialize(fb, feedback_ts, &sm) == RMW_RET_OK) {
+                        std::vector<uint8_t> bytes(sm.buffer, sm.buffer + sm.buffer_length);
+                        feedback_by_goal[h->get_goal_id()].push_back(std::move(bytes));
+                    }
+                    rmw_serialized_message_fini(&sm);
+                };
+            auto future = client->async_send_goal(goal_msg, goal_members->size_of_, options);
             goal_members->fini_function(goal_msg);
             ::operator delete(goal_msg);
             const auto rc = rclcpp::spin_until_future_complete(
@@ -813,37 +841,89 @@ struct ActionBridge {
             if (!handle) {
                 return DRM_ERR_INVALID_DATA;
             }
-            const uint64_t id = next_id++;
-            pending.emplace(id, Pending {handle});
-            if (cap < sizeof(id)) {
-                pending.erase(id);
-                return DRM_ERR_INVALID_ARG;
+            if (has_active) {
+                client->stop_callbacks(handle);
+                return DRM_ERR_BUSY;
             }
-            std::memcpy(state, &id, sizeof(id));
-            *state_len = sizeof(id);
+            const uint64_t id = next_id++;
+            Pending p;
+            p.handle = handle;
+            p.goal_id = handle->get_goal_id();
+            p.result = client->async_get_result(handle, nullptr);
+            pending.emplace(id, std::move(p));
+            active_id = id;
+            has_active = true;
+            *state_len = 0;
             return DRM_OK;
         }
         if (index == 1) {
-            if (*state_len != sizeof(uint64_t)) {
+            if (!has_active) {
                 return DRM_ERR_INVALID_DATA;
             }
-            uint64_t id = 0;
-            std::memcpy(&id, state, sizeof(id));
-            auto it = pending.find(id);
+            auto it = pending.find(active_id);
             if (it == pending.end()) {
                 return DRM_ERR_INVALID_DATA;
             }
             auto handle = it->second.handle;
-            pending.erase(it);
-            auto result_future = client->async_get_result(handle, nullptr);
-            const auto rc = rclcpp::spin_until_future_complete(
-                node, result_future, std::chrono::milliseconds(timeout_ms));
-            if (rc != rclcpp::FutureReturnCode::SUCCESS) {
-                client->stop_callbacks(handle);
-                return rc == rclcpp::FutureReturnCode::TIMEOUT ? DRM_ERR_RETRY
-                                                               : DRM_ERR_INVALID_DATA;
+            const GoalUUID goal_id = it->second.goal_id;
+            auto &result_future = it->second.result;
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(timeout_ms);
+            for (;;) {
+                auto fit = feedback_by_goal.find(goal_id);
+                if (fit != feedback_by_goal.end() && !fit->second.empty()) {
+                    auto fb = std::move(fit->second.front());
+                    fit->second.pop_front();
+                    if (fit->second.empty())
+                        feedback_by_goal.erase(fit);
+                    if (fb.size() > cap) {
+                        *state_len = fb.size();
+                        return DRM_ERR_INVALID_ARG;
+                    }
+                    if (!fb.empty())
+                        std::memcpy(state, fb.data(), fb.size());
+                    *state_len = fb.size();
+                    return DRM_ERR_RETRY;
+                }
+                if (result_future.wait_for(std::chrono::seconds(0)) ==
+                    std::future_status::ready) {
+                    rclcpp::spin_some(node);
+                    auto drained = feedback_by_goal.find(goal_id);
+                    if (drained != feedback_by_goal.end() && !drained->second.empty()) {
+                        continue;
+                    }
+                    break;
+                }
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    pending.erase(it);
+                    has_active = false;
+                    active_id = 0;
+                    client->stop_callbacks(handle);
+                    return DRM_ERR_RETRY;
+                }
+                const auto sr = rclcpp::spin_until_future_complete(
+                    node, result_future, std::chrono::milliseconds(10));
+                if (sr == rclcpp::FutureReturnCode::SUCCESS) {
+                    rclcpp::spin_some(node);
+                    auto drained = feedback_by_goal.find(goal_id);
+                    if (drained != feedback_by_goal.end() && !drained->second.empty()) {
+                        continue;
+                    }
+                    break;
+                }
+                if (sr == rclcpp::FutureReturnCode::INTERRUPTED) {
+                    pending.erase(it);
+                    has_active = false;
+                    active_id = 0;
+                    client->stop_callbacks(handle);
+                    return DRM_ERR_INVALID_DATA;
+                }
             }
             const auto wrapped = result_future.get();
+            pending.erase(it);
+            feedback_by_goal.erase(goal_id);
+            has_active = false;
+            active_id = 0;
             rcutils_allocator_t alloc = rcutils_get_default_allocator();
             rmw_serialized_message_t out = rmw_get_zero_initialized_serialized_message();
             if (rmw_serialized_message_init(&out, 0, &alloc) != RMW_RET_OK) {

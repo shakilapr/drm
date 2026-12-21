@@ -53,6 +53,10 @@ Topic conventions (static, generated from service declarations in manifests):
 - **I-RPC4 CoreUntouched**: rpc adds zero new channel semantics — only the declared topics. Test: code-audit + verify catalogue unchanged.
 - **I-RPC5 SingleWriter**: every generated RPC topic has exactly one publisher; server fan-in is an explicit deterministic multiplexer. Test: `rpc_single_writer`.
 - **I-RPC6 BoundedState**: operation table, per-client outboxes, and the cancel table have declared fixed capacities; full ⇒ `RpcBusy` at admission; the cancel table is session-scoped and garbage-collected — never unbounded growth. Test: `rpc_capacity`.
+- **DeferredProgress**: a phase returning `Status::Retry` does not complete or
+  advance; the reactor emits `Progress` with the current state and re-invokes
+  the same phase on a later worker step. `action_phases_run` counts completed
+  phases only (ADR 0010). REQ: REQ-OPS-010, REQ-OPS-022.
 - **ProgressPayload**: `Progress` events may carry advisory payload bytes (for
   action feedback); the payload is replace-on-new/coalesced and discarded when a
   terminal event commits. The client exposes the most recent payload via
