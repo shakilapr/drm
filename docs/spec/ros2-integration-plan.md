@@ -229,7 +229,7 @@ Current evidence on ROS 2 Jazzy:
 | Real nodes, not synthetic publishers | `real_packages.sh`: `tf2_ros` static transforms, `robot_state_publisher`, `teleop_twist_keyboard`, `rosbag2` recording, headless `rviz2` |
 | Latched TF (`/tf_static`) delivered | bridge latched subscriptions default RELIABLE; `tf2_ros` case passes |
 | Interface definitions translate | 777 interface parts across the installed 40-package Jazzy tree, 0 failures (including `.srv`/`.action`) |
-| Services/actions at runtime | **open**: ROS clients cannot yet call a DRM service/action and vice versa; `drm-rpc` is Ops-layer and has no C ABI/attached transport. `std_srvs` is still refused as a non-message mapping (I-BR5) |
+| Services/actions at runtime | **open**: ROS clients cannot yet call a DRM service/action and vice versa; the transport abstraction (`drm-rpc::RpcTopic` over `Channel`/`AttachedChannel`, ADR-0009) landed and is tested by `attached_transport`; the append-only `drm_rpc_*` C ABI and bridge mapping are the remaining slice. `std_srvs` is still refused as a non-message mapping (I-BR5) |
 
 Remaining work is the dedicated service/action compatibility layer
 (`drm-rpc` attached transport + C ABI + bridge mapping), not topic transport.

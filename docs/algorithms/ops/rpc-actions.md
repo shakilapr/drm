@@ -1,7 +1,7 @@
 # RPC & Actions Algorithms
 
 Normative terminology follows [docs/standards.md](../../standards.md).
-Scope: `drm-rpc` — request-response services and long-running, cancellable action workflows built as a clean library layer over correlated topics; single ordered event stream per client; reactor/worker execution with server sessions, admission control, and bounded outboxes; no changes to core ring buffers. Implements architecture.md §drm-rpc. Owner: E1 (crate `drm-rpc`). Phase 32. Depends on [cursor-delivery.md](../runtime/cursor-delivery.md), [channel-metadata.md](../runtime/channel-metadata.md), [handle-system.md](../toolchain/handle-system.md), [overflow-policies.md](../runtime/overflow-policies.md) (reject gating).
+Scope: `drm-rpc` — request-response services and long-running, cancellable action workflows built as a clean library layer over correlated topics; single ordered event stream per client; reactor/worker execution with server sessions, admission control, and bounded outboxes; no changes to core ring buffers. Implements architecture.md §drm-rpc. Owner: E1 (crate `drm-rpc`). Phase 32. Layer: `runtime` (ADR-0009). Transport-generic over `Channel` and `AttachedChannel`; C ABI `drm_rpc_*` is append-only. Depends on [cursor-delivery.md](../runtime/cursor-delivery.md), [channel-metadata.md](../runtime/channel-metadata.md), [handle-system.md](../toolchain/handle-system.md), [overflow-policies.md](../runtime/overflow-policies.md) (reject gating).
 
 ## REQ Bindings
 
@@ -21,6 +21,7 @@ Scope: `drm-rpc` — request-response services and long-running, cancellable act
 ## Data Structures
 
 ```rust
+pub trait RpcTopic { sample_max, epoch, reader, publish, read_next }  // Channel and AttachedChannel
 pub struct CorrelationId { client_id: u32, session_nonce: u64, counter: u64 }
 pub struct Request { correlation_id: CorrelationId, target_server_session: u128, // 0 = unknown / first contact
  payload: BoundedBytes, remaining_budget_ns: Option<u64> } // relative budget, not an absolute clock reading

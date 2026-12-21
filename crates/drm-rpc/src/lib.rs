@@ -32,7 +32,69 @@ pub mod server;
 
 pub use action::{ActionContext, ActionExec, ActionState, ActionStep, Phase};
 
+use drm_core::channel::attached::AttachedChannel;
+use drm_core::channel::{Channel, ReadOutcome, ReaderState};
 use drm_types::Status;
+
+/// Transport contract shared by the in-process fast path and the attached
+/// segment path (ADR-0009). `drm-rpc` never assumes a specific channel
+/// representation: request/cancel publishers and the event consumer are any
+/// implementation of this trait.
+/// REQ: REQ-OPS-012, REQ-OPS-024.
+pub trait RpcTopic {
+    /// Maximum sample size in bytes.
+    fn sample_max(&self) -> u64;
+    /// Current publisher epoch (restart detection, `I-RPC9`).
+    fn epoch(&self) -> u32;
+    /// Fresh reader cursor for this topic.
+    fn reader(&self) -> ReaderState;
+    /// Copy-publishes one encoded frame.
+    ///
+    /// # Errors
+    /// The channel's publish status.
+    fn publish(&self, src: &[u8]) -> Result<u64, Status>;
+    /// Copy-reads the next frame after the cursor.
+    ///
+    /// # Errors
+    /// The channel's read status.
+    fn read_next(&self, state: &mut ReaderState, dst: &mut [u8]) -> Result<ReadOutcome, Status>;
+}
+
+impl RpcTopic for Channel {
+    fn sample_max(&self) -> u64 {
+        self.sample_max()
+    }
+    fn epoch(&self) -> u32 {
+        self.epoch()
+    }
+    fn reader(&self) -> ReaderState {
+        self.reader()
+    }
+    fn publish(&self, src: &[u8]) -> Result<u64, Status> {
+        self.publish(src)
+    }
+    fn read_next(&self, state: &mut ReaderState, dst: &mut [u8]) -> Result<ReadOutcome, Status> {
+        self.try_next(state, 0, dst, 4)
+    }
+}
+
+impl RpcTopic for AttachedChannel<'_> {
+    fn sample_max(&self) -> u64 {
+        self.sample_max()
+    }
+    fn epoch(&self) -> u32 {
+        self.epoch()
+    }
+    fn reader(&self) -> ReaderState {
+        self.reader()
+    }
+    fn publish(&self, src: &[u8]) -> Result<u64, Status> {
+        self.publish(src)
+    }
+    fn read_next(&self, state: &mut ReaderState, dst: &mut [u8]) -> Result<ReadOutcome, Status> {
+        self.read_next(state, dst)
+    }
+}
 
 /// Correlation identity (`rpc-actions.md` §Data Structures
 /// `CorrelationId`). `{client_id, session_nonce, counter}` is unique until

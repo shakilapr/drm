@@ -363,6 +363,13 @@ impl<'m> AttachedChannel<'m> {
         self.try_sequence(state, ws - 1, buf)
     }
 
+    /// Payload capacity declared by the attached descriptor.
+    /// REQ: REQ-CORE-103.
+    #[must_use]
+    pub fn sample_max(&self) -> u64 {
+        self.view.descriptor.payload_capacity
+    }
+
     /// Reads the next sequence after the reader's cursor (copy form).
     ///
     /// # Errors

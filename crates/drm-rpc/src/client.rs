@@ -7,15 +7,13 @@
 //! terminal is dropped as stale by cid (`I-RPC3`).
 //! REQ: REQ-OPS-012, REQ-OPS-013, REQ-OPS-023, REQ-OPS-025.
 
-use drm_core::channel::{Channel, ReadOutcome, ReaderState};
+use drm_core::channel::{ReadOutcome, ReaderState};
+
+use crate::RpcTopic;
 use drm_types::Status;
 
 use crate::codec::{self, Cancel, Request, RpcEvent};
 use crate::{CorrelationId, EventKind, Outcome, RpcError};
-
-/// Bounded read retry budget passed to the core cursor (`cursor-delivery`
-/// `I-C10`).
-const RETRY_BUDGET: u32 = 4;
 
 /// Parameters for [`RpcClient::call`].
 /// REQ: REQ-OPS-023.
@@ -95,9 +93,9 @@ pub struct RpcClient<'a> {
     session_nonce: u64,
     next_counter: u64,
     observed_session: u128,
-    request: &'a Channel,
-    cancel: &'a Channel,
-    event: &'a Channel,
+    request: &'a dyn RpcTopic,
+    cancel: &'a dyn RpcTopic,
+    event: &'a dyn RpcTopic,
     event_state: ReaderState,
     event_epoch: u32,
     waiters: Vec<Option<Waiter>>,
@@ -124,9 +122,9 @@ impl<'a> RpcClient<'a> {
     pub fn new(
         client_id: u32,
         session_nonce: u64,
-        request: &'a Channel,
-        cancel: &'a Channel,
-        event: &'a Channel,
+        request: &'a dyn RpcTopic,
+        cancel: &'a dyn RpcTopic,
+        event: &'a dyn RpcTopic,
         max_in_flight: usize,
     ) -> Result<Self, RpcError> {
         if max_in_flight == 0 {
@@ -251,7 +249,7 @@ impl<'a> RpcClient<'a> {
         loop {
             match self
                 .event
-                .try_next(&mut self.event_state, 0, &mut self.read_buf, RETRY_BUDGET)
+                .read_next(&mut self.event_state, &mut self.read_buf)
             {
                 Ok(ReadOutcome::Sample) => {
                     let ev = codec::decode_event(&self.read_buf)?;

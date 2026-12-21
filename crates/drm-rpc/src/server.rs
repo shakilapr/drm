@@ -12,16 +12,14 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use drm_core::channel::{Channel, ReadOutcome, ReaderState};
+use drm_core::channel::{ReadOutcome, ReaderState};
+
+use crate::RpcTopic;
 use drm_types::Status;
 
 use crate::action::{ActionContext, ActionExec, ActionStep, Phase, outcome_from};
 use crate::codec::{self, Cancel, Request, RpcEvent};
 use crate::{CorrelationId, EventKind, Outcome, RpcError};
-
-/// Bounded read retry budget passed to the core cursor (`cursor-delivery`
-/// `I-C10`).
-const RETRY_BUDGET: u32 = 4;
 
 /// One admitted operation's execution contract. The M16W1 server runs unary
 /// handlers; the M16W2 server also drives declared [`Phase`] sequences via
@@ -96,7 +94,7 @@ impl Outbox {
     ///
     /// # Errors
     /// [`RpcError::Status`]`(InvalidData)` if an event frame cannot be encoded.
-    pub fn flush(&mut self, topic: &Channel, scratch: &mut [u8]) -> Result<usize, RpcError> {
+    pub fn flush(&mut self, topic: &dyn RpcTopic, scratch: &mut [u8]) -> Result<usize, RpcError> {
         let mut published = 0;
         if let Some(progress) = self.pending_progress.take() {
             let len = codec::encode_event(&progress, scratch)?;
@@ -138,9 +136,9 @@ impl Outbox {
 /// REQ: REQ-OPS-012, REQ-OPS-021, REQ-OPS-022.
 pub struct ClientLink<'a> {
     client_id: u32,
-    request: &'a Channel,
-    cancel: &'a Channel,
-    event: &'a Channel,
+    request: &'a dyn RpcTopic,
+    cancel: &'a dyn RpcTopic,
+    event: &'a dyn RpcTopic,
     request_state: ReaderState,
     cancel_state: ReaderState,
     request_scratch: Vec<u8>,
@@ -157,9 +155,9 @@ impl<'a> ClientLink<'a> {
     /// [`Status::InvalidConfig`] when a channel payload bound is unaddressable.
     pub fn new(
         client_id: u32,
-        request: &'a Channel,
-        cancel: &'a Channel,
-        event: &'a Channel,
+        request: &'a dyn RpcTopic,
+        cancel: &'a dyn RpcTopic,
+        event: &'a dyn RpcTopic,
     ) -> Result<Self, Status> {
         let request_scratch =
             vec![0_u8; usize::try_from(request.sample_max()).map_err(|_| Status::InvalidConfig)?];
@@ -187,12 +185,10 @@ impl<'a> ClientLink<'a> {
     /// # Errors
     /// Channel read errors and malformed request frames.
     fn read_request(&mut self) -> Result<Option<Request>, RpcError> {
-        match self.request.try_next(
-            &mut self.request_state,
-            0,
-            &mut self.request_scratch,
-            RETRY_BUDGET,
-        ) {
+        match self
+            .request
+            .read_next(&mut self.request_state, &mut self.request_scratch)
+        {
             Ok(ReadOutcome::Sample) => Ok(Some(codec::decode_request(&self.request_scratch)?)),
             Ok(ReadOutcome::Gap { .. } | ReadOutcome::Empty | ReadOutcome::WouldRetry) => Ok(None),
             Err(e) => Err(RpcError::from(e)),
@@ -205,12 +201,10 @@ impl<'a> ClientLink<'a> {
     /// # Errors
     /// Channel read errors and malformed cancel frames.
     fn read_cancel(&mut self) -> Result<Option<Cancel>, RpcError> {
-        match self.cancel.try_next(
-            &mut self.cancel_state,
-            0,
-            &mut self.cancel_scratch,
-            RETRY_BUDGET,
-        ) {
+        match self
+            .cancel
+            .read_next(&mut self.cancel_state, &mut self.cancel_scratch)
+        {
             Ok(ReadOutcome::Sample) => Ok(Some(codec::decode_cancel(&self.cancel_scratch)?)),
             Ok(ReadOutcome::Gap { .. } | ReadOutcome::Empty | ReadOutcome::WouldRetry) => Ok(None),
             Err(e) => Err(RpcError::from(e)),

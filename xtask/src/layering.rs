@@ -21,9 +21,9 @@ enum Layer {
 fn layer_of(crate_name: &str) -> Option<Layer> {
     match crate_name {
         "drm-types" | "drm-cdr" => Some(Layer::Types),
-        "drm-core" | "drm-ffi" | "drm-router" | "drm-spatial" => Some(Layer::Runtime),
+        "drm-core" | "drm-ffi" | "drm-router" | "drm-spatial" | "drm-rpc" => Some(Layer::Runtime),
         "drm-workspace" => Some(Layer::Toolchain),
-        "drm-record" | "drm-diag" | "drm-trace" | "drm-rpc" => Some(Layer::Ops),
+        "drm-record" | "drm-diag" | "drm-trace" => Some(Layer::Ops),
         "drm" | "drm-python" => Some(Layer::Bindings),
         "drm-cli" | "drm-extension-host" | "xtask" => Some(Layer::Facade),
         _ => None,
