@@ -58,11 +58,11 @@ drm/
 │   ├── drm-extension-host/         # WASM extension host process (wasmtime resource budgets)
 │   └── xtask/                      # all repository automation (§5.1); README.md = command registry
 │
-├── bindings/                       # first-party bindings over drm-ffi
+├── bindings/                       # first-party bindings over drm-ffi (C++ includes ROS 2 bridge/RMW adapters)
 │   ├── c/                          # drm.h distribution + pure C11 ABI conformance suite
 │   │   ├── include/drm/drm.h
 │   │   └── tests/
-│   ├── cpp/                        # C++20 header-only RAII (drm::Borrow<T>) + Catch2 tests
+│   ├── cpp/                        # C++ bindings, ros2-bridge, ros2-rmw                        # C++20 header-only RAII (drm::Borrow<T>) + Catch2 tests
 │   │   ├── include/drm/drm.hpp
 │   │   └── tests/
 │   ├── rust/crates/drm/            # safe Rust SDK; borrow guards (root workspace member)

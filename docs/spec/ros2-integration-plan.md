@@ -257,3 +257,20 @@ observed through `ros2 topic echo`; `package_matrix.sh` passes 10 real package
 message types including `nav2_msgs` and `sensor_msgs/Image`; `real_packages.sh`
 passes `tf2_ros`, `robot_state_publisher`, `teleop_twist_keyboard`, `rosbag2`,
 and headless `rviz2`.
+
+
+## Phase 9 — ROS 2 RMW backend — `in progress`
+
+ADR 0011 makes `rmw_drm_cpp` an optional declared-only RMW backend: unmodified
+ROS 2 packages select it per process, topics map to declared DRM attached
+segments, and ROS typesupport CDR stays at the adapter boundary. The existing
+bridge remains the inter-domain DDS path.
+
+Current evidence on ROS 2 Jazzy:
+
+| Criterion | Evidence |
+|---|---|
+| Builds and loads via `RMW_IMPLEMENTATION` | `tests/ros2_bridge/rmw_probe.sh` builds `librmw_drm_cpp.so` and runs `demo_nodes_cpp` with `RMW_IMPLEMENTATION=rmw_drm_cpp` |
+| Unmodified talker/listener exchange messages over DRM | `rmw_probe.sh`: listener-first real `demo_nodes_cpp talker`/`listener`, listener heard `Hello World: 1` and `:2` |
+| Undeclared topic / duplicate publisher refused | `rmw_probe.sh`: remapped `/undeclared` publisher fails; second `/chatter` publisher fails (`publisher attach failed` / single-writer) |
+| Unsupported RMW features reported | `rmw_feature_supported` subset; service/RPC transport is next slice |

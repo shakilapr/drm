@@ -617,6 +617,19 @@ A third-party middleware is reached through an explicit **bridge process**, neve
 
 **Isolation.** A bridge process failing, restarting, or stalling affects only its declared topics: other topics, other bridges, and all local DRM traffic continue. The bridge holds no lock or resource that a local publisher needs.
 
+### ROS 2 RMW Backend
+
+A ROS 2 package may instead bind through a DRM RMW backend (`rmw_drm_cpp`,
+ADR 0011). This is a binding adapter, not a bridge process: unmodified ROS 2
+nodes open DRM attached endpoints in-process through the public C ABI. The
+deployment manifest is authoritative; only declared topics are accepted, one
+publisher owns a DRM topic, and a second publisher is refused unless an explicit
+multiplexer owns the topic. ROS typesupport CDR is encoded/decoded inside the
+adapter; `drm-core` acquires no ROS or CDR dependency. Graph queries are
+synthesized from the manifest and local entities; unsupported RMW features
+return `RMW_RET_UNSUPPORTED`. The bridge process above remains the inter-domain
+path for DDS peers and tools.
+
 ## The DRM Compiler Architecture
 
 DRM separates communication dependencies from application compilation dependencies. The foundational rule is:
