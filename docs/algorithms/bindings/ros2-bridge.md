@@ -35,6 +35,9 @@ ROS→DRM and `ros:<topic>@<type>[;<flags>]=drm:<canonical>` for DRM→ROS, wher
 `rpc:ros:<service>@<type>=drm:<req>,<cancel>,<event>[;client=N]`: the bridge acts
 as the DRM RPC server for those three declared topics and calls the ROS service
 through `rclcpp::GenericClient`, forwarding CDR request/response bytes.
+`srv:ros:<service>@<type>=drm:<req>,<cancel>,<event>[;client=N]` is the inverse:
+the bridge creates a ROS service server (`rcl_service_*`) and drives a DRM RPC
+client (`drm_rpc_client_*`) for each request.
 
 ## Invariants
 
@@ -87,13 +90,17 @@ fn main(deployment_json, lock_dir, mappings) -> ExitCode {
 3. **DRM→ROS.** `read_next` copies one sample into the declared capacity; the
    bridge publishes it as a serialized ROS message. `NoSample`/`Retry` are normal
    idling, not errors.
-4. **DRM ↔ ROS service.** `rpc:` mappings open a DRM RPC server over the
+4. **DRM → ROS service.** `rpc:` mappings open a DRM RPC server over the
    declared request/cancel/event topics; each admitted request is deserialized
    into the ROS service request message, sent via `rclcpp::GenericClient`, and
    the serialized response is returned as the RPC terminal payload. The main
    loop advances `drm_rpc_server_step` every iteration; a timeout cleans up the
    pending generic request and returns `DRM_ERR_RETRY`.
-5. **Shutdown.** Every attachment is closed; the segment outlives the bridge if
+5. **ROS → DRM service.** `srv:` mappings create an `rcl_service_t`; each taken
+   request is serialized to CDR and sent through `drm_rpc_call` to a DRM RPC
+   service server, and the terminal payload is deserialized into the ROS
+   response and sent back with `rcl_send_response`.
+6. **Shutdown.** Every attachment is closed; the segment outlives the bridge if
    the publisher still holds it.
 
 ## Edge Cases & Errors
@@ -125,3 +132,4 @@ fn main(deployment_json, lock_dir, mappings) -> ExitCode {
 | `bridge_refuses_non_message_type` | I-BR5 |
 | `bridge_honours_declared_qos` | I-BR6: `/tf_static` arrives only with `transient_local` |
 | `rpc_service_probe.sh` | DRM RPC client → bridge → real ROS 2 `SetBool` service → DRM client |
+| `rpc_ros_to_drm_probe.sh` | real ROS 2 `SetBool` client → bridge → DRM RPC server → response |

@@ -19,6 +19,7 @@
 #include <rclcpp/serialized_message.hpp>
 #include <rclcpp/typesupport_helpers.hpp>
 
+#include <rcl/service.h>
 #include <rmw/rmw.h>
 #include <rcutils/allocator.h>
 #include <rosidl_runtime_cpp/message_initialization.hpp>
@@ -557,6 +558,157 @@ extern "C" drm_status service_handler(void *user, const uint8_t *req, size_t req
     }
 }
 
+struct RosServiceChannel {
+    std::string drm_request;
+    std::string drm_cancel;
+    std::string drm_event;
+    std::string ros_service;
+    std::string ros_type;
+    uint32_t client_id = 0;
+
+    std::string segment[3];
+    uint8_t schema[3][16] = {};
+    uint8_t layout[3][16] = {};
+    drm_rpc_topic_config cfg[3] = {};
+    drm_rpc_client *client = nullptr;
+
+    std::shared_ptr<rcpputils::SharedLibrary> cpp_lib;
+    std::shared_ptr<rcpputils::SharedLibrary> intro_lib;
+    const rosidl_message_type_support_t *request_ts = nullptr;
+    const rosidl_message_type_support_t *response_ts = nullptr;
+    const rosidl_typesupport_introspection_cpp::MessageMembers *request_members = nullptr;
+    const rosidl_typesupport_introspection_cpp::MessageMembers *response_members = nullptr;
+    rclcpp::Node::SharedPtr node_owner;
+    rcl_node_t *node_handle = nullptr;
+    rcl_service_t service = rcl_get_zero_initialized_service();
+    bool service_inited = false;
+    uint64_t timeout_ms = 2000;
+
+    bool init_ros(const rclcpp::Node::SharedPtr &node, const std::string &type,
+                  const std::string &name) {
+        try {
+            cpp_lib = rclcpp::get_typesupport_library(type, "rosidl_typesupport_cpp");
+            const auto *svc_cpp =
+                rclcpp::get_service_typesupport_handle(type, "rosidl_typesupport_cpp", *cpp_lib);
+            request_ts = svc_cpp->request_typesupport;
+            response_ts = svc_cpp->response_typesupport;
+            intro_lib =
+                rclcpp::get_typesupport_library(type, "rosidl_typesupport_introspection_cpp");
+            const auto *svc_intro = rclcpp::get_service_typesupport_handle(
+                type, "rosidl_typesupport_introspection_cpp", *intro_lib);
+            const auto *members =
+                static_cast<const rosidl_typesupport_introspection_cpp::ServiceMembers *>(
+                    svc_intro->data);
+            request_members = members->request_members_;
+            response_members = members->response_members_;
+            node_owner = node;
+            node_handle = node->get_node_base_interface()->get_rcl_node_handle();
+            rcl_service_options_t opts = rcl_service_get_default_options();
+            const rcl_ret_t rc = rcl_service_init(&service, node_handle, svc_cpp, name.c_str(),
+                                                  &opts);
+            if (rc != RCL_RET_OK) {
+                std::cerr << "bridge: rcl_service_init(" << name << ") -> " << rc << "\n";
+                return false;
+            }
+            service_inited = true;
+        } catch (const std::exception &e) {
+            std::cerr << "bridge: ROS service " << name << " @ " << type << ": " << e.what()
+                      << "\n";
+            return false;
+        }
+        return request_ts != nullptr && response_ts != nullptr && request_members != nullptr &&
+               response_members != nullptr;
+    }
+
+    void fini_ros() {
+        if (service_inited && node_handle != nullptr) {
+            const rcl_ret_t rc = rcl_service_fini(&service, node_handle);
+            (void)rc;
+            service_inited = false;
+        }
+    }
+
+    drm_status step(uint64_t now_ns) {
+        void *req_msg = ::operator new(request_members->size_of_);
+        request_members->init_function(req_msg, rosidl_runtime_cpp::MessageInitialization::ALL);
+        auto cleanup_req = [&]() {
+            request_members->fini_function(req_msg);
+            ::operator delete(req_msg);
+        };
+        rmw_request_id_t header{};
+        const rcl_ret_t take = rcl_take_request(&service, &header, req_msg);
+        if (take != RCL_RET_OK) {
+            cleanup_req();
+            return DRM_ERR_NO_SAMPLE;
+        }
+        rcutils_allocator_t alloc = rcutils_get_default_allocator();
+        rmw_serialized_message_t in = rmw_get_zero_initialized_serialized_message();
+        if (rmw_serialized_message_init(&in, 0, &alloc) != RMW_RET_OK) {
+            cleanup_req();
+            return DRM_ERR_INVALID_DATA;
+        }
+        if (rmw_serialize(req_msg, request_ts, &in) != RMW_RET_OK) {
+            rmw_serialized_message_fini(&in);
+            cleanup_req();
+            return DRM_ERR_INVALID_DATA;
+        }
+        cleanup_req();
+        std::vector<uint8_t> resp(static_cast<size_t>(cfg[2].sample_max));
+        size_t out_len = 0;
+        const drm_status call =
+            drm_rpc_call(client, nullptr, in.buffer, in.buffer_length, resp.data(), resp.size(),
+                         &out_len, timeout_ms * 1000000ULL, now_ns, 200000);
+        rmw_serialized_message_fini(&in);
+        if (call != DRM_OK) {
+            std::cerr << "bridge: ROS service " << ros_service
+                      << ": DRM RPC call failed -> " << call << "\n";
+            return call;
+        }
+        void *resp_msg = ::operator new(response_members->size_of_);
+        response_members->init_function(resp_msg, rosidl_runtime_cpp::MessageInitialization::ALL);
+        rmw_serialized_message_t out = rmw_get_zero_initialized_serialized_message();
+        out.buffer = resp.data();
+        out.buffer_length = out_len;
+        out.buffer_capacity = out_len;
+        const rmw_ret_t dr = rmw_deserialize(&out, response_ts, resp_msg);
+        if (dr != RMW_RET_OK) {
+            std::cerr << "bridge: ROS service " << ros_service
+                      << ": rmw_deserialize(response) -> " << dr << "\n";
+            response_members->fini_function(resp_msg);
+            ::operator delete(resp_msg);
+            return DRM_ERR_INVALID_DATA;
+        }
+        const rcl_ret_t sent = rcl_send_response(&service, &header, resp_msg);
+        response_members->fini_function(resp_msg);
+        ::operator delete(resp_msg);
+        if (sent != RCL_RET_OK) {
+            std::cerr << "bridge: ROS service " << ros_service
+                      << ": rcl_send_response -> " << sent << "\n";
+            return DRM_ERR_INVALID_DATA;
+        }
+        return DRM_OK;
+    }
+};
+
+// `srv:` mapping is the inverse of `rpc:`: the bridge serves a ROS service and
+// forwards each request to a DRM RPC service server through a DRM RPC client.
+bool parse_ros_service_mapping(const std::string &spec, RosServiceChannel *out) {
+    if (spec.rfind("srv:", 0) != 0)
+        return false;
+    ServiceChannel tmp;
+    ServiceChannel *t = &tmp;
+    const std::string derived = "rpc:" + spec.substr(4);
+    if (!parse_service_mapping(derived, t))
+        return false;
+    out->drm_request = tmp.drm_request;
+    out->drm_cancel = tmp.drm_cancel;
+    out->drm_event = tmp.drm_event;
+    out->ros_service = tmp.ros_service;
+    out->ros_type = tmp.ros_type;
+    out->client_id = tmp.client_id;
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -577,6 +729,7 @@ int main(int argc, char **argv) {
 
     std::vector<Channel> channels;
     std::vector<std::unique_ptr<ServiceChannel>> services;
+    std::vector<std::unique_ptr<RosServiceChannel>> ros_services;
     double duration_s = 0.0;
     for (int i = 3; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -586,6 +739,43 @@ int main(int argc, char **argv) {
                 return 2;
             }
             duration_s = std::atof(argv[++i]);
+            continue;
+        }
+        if (arg.rfind("srv:", 0) == 0) {
+            auto sc = std::make_unique<RosServiceChannel>();
+            if (!parse_ros_service_mapping(arg, sc.get())) {
+                std::cerr << "bridge: malformed ROS service mapping `" << arg << "`\n";
+                return 2;
+            }
+            std::string *topics[3] = {&sc->drm_request, &sc->drm_cancel, &sc->drm_event};
+            for (int j = 0; j < 3; ++j) {
+                const auto entry = config.topics.find(*topics[j]);
+                if (entry == config.topics.end()) {
+                    std::cerr << "bridge: service mapping names `" << *topics[j]
+                              << "`, which the deployment does not declare\n";
+                    return 3;
+                }
+                const auto &conn = entry->second;
+                if (!unhex(conn.schema_hash, sc->schema[j]) ||
+                    !unhex(conn.layout_hash, sc->layout[j])) {
+                    std::cerr << "bridge: " << *topics[j] << ": malformed contract digest\n";
+                    return 3;
+                }
+                sc->segment[j] = segment_name(config.deployment_id, conn.slot);
+                sc->cfg[j].segment_name = sc->segment[j].c_str();
+                sc->cfg[j].topic_name = topics[j]->c_str();
+                sc->cfg[j].lock_dir = lock_dir.c_str();
+                sc->cfg[j].schema_hash = sc->schema[j];
+                sc->cfg[j].layout_hash = sc->layout[j];
+                sc->cfg[j].topic_handle = static_cast<uint32_t>(conn.slot);
+                sc->cfg[j].sample_max = conn.payload_capacity;
+                sc->cfg[j].depth = conn.history_depth;
+                sc->cfg[j].pool = conn.pool_size;
+                sc->cfg[j].overflow_policy = conn.overflow == "reject" ? 1 : 0;
+                sc->cfg[j].timeout_ms = 5000;
+                sc->cfg[j].slot_align = conn.slot_align;
+            }
+            ros_services.push_back(std::move(sc));
             continue;
         }
         if (arg.rfind("rpc:", 0) == 0) {
@@ -640,7 +830,7 @@ int main(int argc, char **argv) {
         channel.connection = entry->second;
         channels.push_back(std::move(channel));
     }
-    if (channels.empty() && services.empty()) {
+    if (channels.empty() && services.empty() && ros_services.empty()) {
         std::cerr << "bridge: no declared mappings\n";
         return 2;
     }
@@ -658,6 +848,18 @@ int main(int argc, char **argv) {
     rclcpp::init(argc, argv);
     auto node = std::make_shared<rclcpp::Node>("drm_bridge_ros2");
 
+    for (auto &scp : ros_services) {
+        RosServiceChannel &sc = *scp;
+        if (!sc.init_ros(node, sc.ros_type, sc.ros_service))
+            return 4;
+        const drm_status st = drm_rpc_client_open(
+            &sc.cfg[0], &sc.cfg[1], &sc.cfg[2], sc.client_id, 9001, 4, &sc.client);
+        if (st != DRM_OK) {
+            std::cerr << "bridge: service " << sc.ros_service << ": drm_rpc_client_open -> "
+                      << st << "\n";
+            return 1;
+        }
+    }
     for (auto &scp : services) {
         ServiceChannel &sc = *scp;
         sc.bridge = std::make_unique<ServiceBridge>();
@@ -759,6 +961,11 @@ int main(int argc, char **argv) {
         std::cout << "  rpc " << sc.ros_service << " @ " << sc.ros_type << " <-> drm "
                   << sc.drm_request << "," << sc.drm_cancel << "," << sc.drm_event << "\n";
     }
+    for (const auto &scp : ros_services) {
+        const RosServiceChannel &sc = *scp;
+        std::cout << "  srv " << sc.ros_service << " @ " << sc.ros_type << " <-> drm "
+                  << sc.drm_request << "," << sc.drm_cancel << "," << sc.drm_event << "\n";
+    }
     std::cout.flush();
 
     // Main loop: pump DRM -> ROS channels. A DRM read failure on one channel never
@@ -783,6 +990,20 @@ int main(int argc, char **argv) {
                           << " (missed " << missed << ")\n";
             }
         }
+        for (auto &scp : ros_services) {
+            if (scp->client == nullptr)
+                continue;
+            const uint64_t now_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+            const drm_status status = scp->step(now_ns);
+            if (status != DRM_OK && status != DRM_ERR_NO_SAMPLE &&
+                status != DRM_ERR_RETRY) {
+                std::cerr << "bridge: ROS service " << scp->ros_service << ": step -> "
+                          << status << "\n";
+            }
+        }
         for (auto &scp : services) {
             if (scp->server == nullptr)
                 continue;
@@ -804,6 +1025,13 @@ int main(int argc, char **argv) {
                 break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    for (auto &scp : ros_services) {
+        if (scp->client != nullptr) {
+            (void)drm_rpc_client_close(scp->client);
+            scp->client = nullptr;
+        }
+        scp->fini_ros();
     }
     for (auto &scp : services) {
         if (scp->server != nullptr) {

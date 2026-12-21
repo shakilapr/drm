@@ -100,9 +100,10 @@ Chosen: **Option A**.
   (`drm_rpc_client_open`/`_call`/`_close`, `drm_rpc_server_open`/`_step`/`_close`
   in `drm.h`), action server (`drm_rpc_server_open_action` + phase callback),
   and attached-transport proof (`attached_transport`,
-  `rpc_abi_service_round_trip`, `rpc_abi_action_phases_round_trip`).
-- Open: ROS bridge service/action mapping and a ROS-host end-to-end
-  service/action test.
+  `rpc_abi_service_round_trip`, `rpc_abi_action_phases_round_trip`), bridge
+  service mapping in both directions (`rpc_service_probe.sh`,
+  `rpc_ros_to_drm_probe.sh`).
+- Open: action bridging and ROS-host end-to-end action test.
 
 ## Confirmation
 

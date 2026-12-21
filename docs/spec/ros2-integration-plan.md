@@ -229,7 +229,7 @@ Current evidence on ROS 2 Jazzy:
 | Real nodes, not synthetic publishers | `real_packages.sh`: `tf2_ros` static transforms, `robot_state_publisher`, `teleop_twist_keyboard`, `rosbag2` recording, headless `rviz2` |
 | Latched TF (`/tf_static`) delivered | bridge latched subscriptions default RELIABLE; `tf2_ros` case passes |
 | Interface definitions translate | 777 interface parts across the installed 40-package Jazzy tree, 0 failures (including `.srv`/`.action`) |
-| Services/actions at runtime | **service client path landed**: DRM RPC client → bridge `rpc:` mapping → real ROS 2 `SetBool` service passes (`tests/ros2_bridge/rpc_service_probe.sh`), using `drm_rpc_server_*` and `rclcpp::GenericClient` with CDR request/response conversion. **Open**: ROS client → DRM service server, action bridging, and `std_srvs` is still refused as a non-message topic mapping (I-BR5) |
+| Services/actions at runtime | **both service directions pass**: DRM RPC client → bridge `rpc:` → ROS `SetBool` service (`rpc_service_probe.sh`), and ROS `SetBool` client → bridge `srv:` → DRM RPC server (`rpc_ros_to_drm_probe.sh`). **Open**: action bridging; `std_srvs` is still refused as a non-message topic mapping (I-BR5) |
 
 Remaining work is the dedicated service/action compatibility layer
 (`drm-rpc` attached transport + C ABI + bridge mapping), not topic transport.
