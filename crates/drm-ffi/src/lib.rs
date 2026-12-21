@@ -46,6 +46,7 @@
 #![allow(non_camel_case_types)]
 
 pub mod attached;
+pub mod rpc;
 pub mod spatial;
 
 use core::cell::UnsafeCell;

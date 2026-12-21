@@ -228,6 +228,51 @@ drm_status drm_spatial_encode_tf_latest(drm_spatial_adapter *handle, const char 
 drm_status drm_spatial_encode_tf_static(drm_spatial_adapter *handle, uint8_t *buf, size_t cap,
                                         size_t *out_len);
 
+/* RPC services/actions over attached topics (ADR-0009). A client opens
+ * request/cancel publishers and one event consumer; a server opens the same
+ * request/cancel topics as consumers and the event topic as publisher. */
+typedef struct drm_rpc_client drm_rpc_client;
+typedef struct drm_rpc_server drm_rpc_server;
+
+typedef struct drm_rpc_topic_config {
+    const char *segment_name;
+    const char *topic_name;
+    const char *lock_dir;
+    const uint8_t *schema_hash;
+    const uint8_t *layout_hash;
+    uint32_t topic_handle;
+    uint64_t sample_max;
+    uint64_t depth;
+    uint64_t pool;
+    uint8_t overflow_policy;
+    uint64_t timeout_ms;
+    uint64_t slot_align;
+} drm_rpc_topic_config;
+
+/* Callback for one admitted unary request; writes response bytes into `resp`
+ * (capacity `resp_cap`), sets `out_len`, returns a drm_status code. */
+typedef drm_status (*drm_rpc_handler_fn)(void *user, const uint8_t *req, size_t req_len,
+                                         uint8_t *resp, size_t resp_cap, size_t *out_len);
+
+drm_status drm_rpc_client_open(const drm_rpc_topic_config *request,
+                               const drm_rpc_topic_config *cancel,
+                               const drm_rpc_topic_config *event, uint32_t client_id,
+                               uint64_t session_nonce, uint32_t max_in_flight,
+                               drm_rpc_client **out);
+drm_status drm_rpc_client_close(drm_rpc_client *handle);
+/* `server` may be NULL for a remote server; when non-NULL a co-located server
+ * is advanced during the call. `timeout_ns == 0` means no deadline. */
+drm_status drm_rpc_call(drm_rpc_client *handle, drm_rpc_server *server, const uint8_t *req,
+                        size_t req_len, uint8_t *resp, size_t cap, size_t *out_len,
+                        uint64_t timeout_ns, uint64_t now_ns, uint32_t max_iterations);
+drm_status drm_rpc_server_open(const drm_rpc_topic_config *request,
+                               const drm_rpc_topic_config *cancel,
+                               const drm_rpc_topic_config *event, uint32_t client_id,
+                               uint32_t max_operations, drm_rpc_handler_fn handler, void *user,
+                               drm_rpc_server **out);
+drm_status drm_rpc_server_step(drm_rpc_server *handle, uint64_t now_ns, uint32_t *out_ran);
+drm_status drm_rpc_server_close(drm_rpc_server *handle);
+
 #ifdef __cplusplus
 }
 #endif

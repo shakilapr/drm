@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use drm_core::channel::{ReadOutcome, ReaderState};
+use drm_core::channel::{Channel, ReadOutcome, ReaderState};
 
 use crate::RpcTopic;
 use drm_types::Status;
@@ -136,9 +136,9 @@ impl Outbox {
 /// REQ: REQ-OPS-012, REQ-OPS-021, REQ-OPS-022.
 pub struct ClientLink<'a> {
     client_id: u32,
-    request: &'a dyn RpcTopic,
-    cancel: &'a dyn RpcTopic,
-    event: &'a dyn RpcTopic,
+    request: Box<dyn RpcTopic + 'a>,
+    cancel: Box<dyn RpcTopic + 'a>,
+    event: Box<dyn RpcTopic + 'a>,
     request_state: ReaderState,
     cancel_state: ReaderState,
     request_scratch: Vec<u8>,
@@ -148,6 +148,25 @@ pub struct ClientLink<'a> {
 }
 
 impl<'a> ClientLink<'a> {
+    /// Convenience constructor for in-process `Channel` topics.
+    /// REQ: REQ-OPS-012.
+    ///
+    /// # Errors
+    /// As [`ClientLink::new`].
+    pub fn new_channels(
+        client_id: u32,
+        request: &'a Channel,
+        cancel: &'a Channel,
+        event: &'a Channel,
+    ) -> Result<Self, Status> {
+        Self::new(
+            client_id,
+            Box::new(request),
+            Box::new(cancel),
+            Box::new(event),
+        )
+    }
+
     /// Builds a link over one client's request/cancel/event channels.
     /// REQ: REQ-OPS-012, REQ-OPS-021.
     ///
@@ -155,9 +174,9 @@ impl<'a> ClientLink<'a> {
     /// [`Status::InvalidConfig`] when a channel payload bound is unaddressable.
     pub fn new(
         client_id: u32,
-        request: &'a dyn RpcTopic,
-        cancel: &'a dyn RpcTopic,
-        event: &'a dyn RpcTopic,
+        request: Box<dyn RpcTopic + 'a>,
+        cancel: Box<dyn RpcTopic + 'a>,
+        event: Box<dyn RpcTopic + 'a>,
     ) -> Result<Self, Status> {
         let request_scratch =
             vec![0_u8; usize::try_from(request.sample_max()).map_err(|_| Status::InvalidConfig)?];
@@ -165,13 +184,15 @@ impl<'a> ClientLink<'a> {
             vec![0_u8; usize::try_from(cancel.sample_max()).map_err(|_| Status::InvalidConfig)?];
         let event_scratch =
             vec![0_u8; usize::try_from(event.sample_max()).map_err(|_| Status::InvalidConfig)?];
+        let request_state = request.reader();
+        let cancel_state = cancel.reader();
         Ok(Self {
             client_id,
             request,
             cancel,
             event,
-            request_state: request.reader(),
-            cancel_state: cancel.reader(),
+            request_state,
+            cancel_state,
             request_scratch,
             cancel_scratch,
             event_scratch,
@@ -622,7 +643,8 @@ impl<'a, S: UnaryService> RpcServer<'a, S> {
     /// Event encode errors.
     fn flush_outboxes(&mut self) -> Result<(), RpcError> {
         for link in &mut self.clients {
-            link.outbox.flush(link.event, &mut link.event_scratch)?;
+            link.outbox
+                .flush(link.event.as_ref(), &mut link.event_scratch)?;
         }
         Ok(())
     }

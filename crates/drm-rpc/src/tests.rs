@@ -150,13 +150,13 @@ fn call_round_trip() {
     let request = topic();
     let cancel = topic();
     let event = topic();
-    let mut client = RpcClient::new(7, 0xABCD, &request, &cancel, &event, 4)
+    let mut client = RpcClient::new_channels(7, 0xABCD, &request, &cancel, &event, 4)
         .unwrap_or_else(|e| unreachable!("client: {e:?}"));
     let mut server = RpcServer::new(
         0x1234_5678,
         Echo,
         vec![
-            ClientLink::new(7, &request, &cancel, &event)
+            ClientLink::new_channels(7, &request, &cancel, &event)
                 .unwrap_or_else(|e| unreachable!("link: {e:?}")),
         ],
         4,
@@ -189,13 +189,13 @@ fn call_remote_failure() {
     let request = topic();
     let cancel = topic();
     let event = topic();
-    let mut client = RpcClient::new(1, 9, &request, &cancel, &event, 2)
+    let mut client = RpcClient::new_channels(1, 9, &request, &cancel, &event, 2)
         .unwrap_or_else(|e| unreachable!("client: {e:?}"));
     let mut server = RpcServer::new(
         42,
         Failing,
         vec![
-            ClientLink::new(1, &request, &cancel, &event)
+            ClientLink::new_channels(1, &request, &cancel, &event)
                 .unwrap_or_else(|e| unreachable!("link: {e:?}")),
         ],
         2,
@@ -243,11 +243,11 @@ fn dispatch_concurrent_no_cross_correlation() {
         for i in 0..clients_n {
             let idx = usize::try_from(i).unwrap_or(0);
             clients.push(
-                RpcClient::new(i, 1, &requests[idx], &cancels[idx], &events[idx], 4)
+                RpcClient::new_channels(i, 1, &requests[idx], &cancels[idx], &events[idx], 4)
                     .unwrap_or_else(|e| unreachable!("client: {e:?}")),
             );
             links.push(
-                ClientLink::new(i, &requests[idx], &cancels[idx], &events[idx])
+                ClientLink::new_channels(i, &requests[idx], &cancels[idx], &events[idx])
                     .unwrap_or_else(|e| unreachable!("link: {e:?}")),
             );
         }
@@ -304,13 +304,13 @@ fn dispatch_timeout_expires_and_late_terminal_stale() {
     let request = topic();
     let cancel = topic();
     let event = topic();
-    let mut client = RpcClient::new(3, 1, &request, &cancel, &event, 4)
+    let mut client = RpcClient::new_channels(3, 1, &request, &cancel, &event, 4)
         .unwrap_or_else(|e| unreachable!("client: {e:?}"));
     let mut server = RpcServer::new(
         0x77,
         Echo,
         vec![
-            ClientLink::new(3, &request, &cancel, &event)
+            ClientLink::new_channels(3, &request, &cancel, &event)
                 .unwrap_or_else(|e| unreachable!("link: {e:?}")),
         ],
         4,
@@ -365,12 +365,14 @@ fn dispatch_admission_busy() {
     let c1 = topic();
     let e1 = topic();
     let mut clients = [
-        RpcClient::new(0, 1, &r0, &c0, &e0, 2).unwrap_or_else(|e| unreachable!("c0: {e:?}")),
-        RpcClient::new(1, 1, &r1, &c1, &e1, 2).unwrap_or_else(|e| unreachable!("c1: {e:?}")),
+        RpcClient::new_channels(0, 1, &r0, &c0, &e0, 2)
+            .unwrap_or_else(|e| unreachable!("c0: {e:?}")),
+        RpcClient::new_channels(1, 1, &r1, &c1, &e1, 2)
+            .unwrap_or_else(|e| unreachable!("c1: {e:?}")),
     ];
     let links = vec![
-        ClientLink::new(0, &r0, &c0, &e0).unwrap_or_else(|e| unreachable!("l0: {e:?}")),
-        ClientLink::new(1, &r1, &c1, &e1).unwrap_or_else(|e| unreachable!("l1: {e:?}")),
+        ClientLink::new_channels(0, &r0, &c0, &e0).unwrap_or_else(|e| unreachable!("l0: {e:?}")),
+        ClientLink::new_channels(1, &r1, &c1, &e1).unwrap_or_else(|e| unreachable!("l1: {e:?}")),
     ];
     let mut server =
         RpcServer::new(5, Echo, links, 1).unwrap_or_else(|e| unreachable!("server: {e:?}"));
@@ -404,8 +406,8 @@ fn rpc_capacity_busy_gap_forward() {
     let cr = topic();
     let cc = topic();
     let ce = topic();
-    let mut solo =
-        RpcClient::new(0, 1, &cr, &cc, &ce, 1).unwrap_or_else(|e| unreachable!("client: {e:?}"));
+    let mut solo = RpcClient::new_channels(0, 1, &cr, &cc, &ce, 1)
+        .unwrap_or_else(|e| unreachable!("client: {e:?}"));
     let _first = solo
         .submit(b"a", None, 0)
         .unwrap_or_else(|e| unreachable!("submit: {e:?}"));
@@ -420,12 +422,14 @@ fn rpc_capacity_busy_gap_forward() {
     let c1 = topic();
     let e1 = topic();
     let mut clients = [
-        RpcClient::new(0, 1, &r0, &c0, &e0, 2).unwrap_or_else(|e| unreachable!("c0: {e:?}")),
-        RpcClient::new(1, 1, &r1, &c1, &e1, 2).unwrap_or_else(|e| unreachable!("c1: {e:?}")),
+        RpcClient::new_channels(0, 1, &r0, &c0, &e0, 2)
+            .unwrap_or_else(|e| unreachable!("c0: {e:?}")),
+        RpcClient::new_channels(1, 1, &r1, &c1, &e1, 2)
+            .unwrap_or_else(|e| unreachable!("c1: {e:?}")),
     ];
     let links = vec![
-        ClientLink::new(0, &r0, &c0, &e0).unwrap_or_else(|e| unreachable!("l0: {e:?}")),
-        ClientLink::new(1, &r1, &c1, &e1).unwrap_or_else(|e| unreachable!("l1: {e:?}")),
+        ClientLink::new_channels(0, &r0, &c0, &e0).unwrap_or_else(|e| unreachable!("l0: {e:?}")),
+        ClientLink::new_channels(1, &r1, &c1, &e1).unwrap_or_else(|e| unreachable!("l1: {e:?}")),
     ];
     let mut server =
         RpcServer::new(5, Echo, links, 1).unwrap_or_else(|e| unreachable!("server: {e:?}"));
@@ -486,7 +490,7 @@ fn server_session_stale_dropped() {
         0xDEAD_BEEF,
         Echo,
         vec![
-            ClientLink::new(0, &request, &cancel, &event)
+            ClientLink::new_channels(0, &request, &cancel, &event)
                 .unwrap_or_else(|e| unreachable!("link: {e:?}")),
         ],
         4,
@@ -522,7 +526,7 @@ fn event_order_invalid_terminal_first() {
     let request = topic();
     let cancel = topic();
     let event = topic();
-    let mut client = RpcClient::new(0, 1, &request, &cancel, &event, 2)
+    let mut client = RpcClient::new_channels(0, 1, &request, &cancel, &event, 2)
         .unwrap_or_else(|e| unreachable!("client: {e:?}"));
     let cid = client
         .submit(b"q", None, 0)
@@ -552,13 +556,13 @@ fn cancel_accepted_terminal_cancelled() {
     let request = topic();
     let cancel = topic();
     let event = topic();
-    let mut client = RpcClient::new(2, 1, &request, &cancel, &event, 2)
+    let mut client = RpcClient::new_channels(2, 1, &request, &cancel, &event, 2)
         .unwrap_or_else(|e| unreachable!("client: {e:?}"));
     let mut server = RpcServer::new(
         0x55,
         Echo,
         vec![
-            ClientLink::new(2, &request, &cancel, &event)
+            ClientLink::new_channels(2, &request, &cancel, &event)
                 .unwrap_or_else(|e| unreachable!("link: {e:?}")),
         ],
         2,
@@ -617,13 +621,13 @@ fn action_runs_all_phases() {
     let request = topic();
     let cancel = topic();
     let event = topic();
-    let mut client = RpcClient::new(0, 1, &request, &cancel, &event, 4)
+    let mut client = RpcClient::new_channels(0, 1, &request, &cancel, &event, 4)
         .unwrap_or_else(|e| unreachable!("client: {e:?}"));
     let mut server = RpcServer::new(
         0x11,
         PhaseAction,
         vec![
-            ClientLink::new(0, &request, &cancel, &event)
+            ClientLink::new_channels(0, &request, &cancel, &event)
                 .unwrap_or_else(|e| unreachable!("link: {e:?}")),
         ],
         4,
@@ -666,13 +670,13 @@ fn cancel_at_each_phase_boundary() {
         let request = topic();
         let cancel = topic();
         let event = topic();
-        let mut client = RpcClient::new(0, 1, &request, &cancel, &event, 4)
+        let mut client = RpcClient::new_channels(0, 1, &request, &cancel, &event, 4)
             .unwrap_or_else(|e| unreachable!("client: {e:?}"));
         let mut server = RpcServer::new(
             0x22,
             PhaseAction,
             vec![
-                ClientLink::new(0, &request, &cancel, &event)
+                ClientLink::new_channels(0, &request, &cancel, &event)
                     .unwrap_or_else(|e| unreachable!("link: {e:?}")),
             ],
             4,

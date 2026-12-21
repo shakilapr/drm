@@ -10,6 +10,7 @@ pub mod ccb;
 pub mod freshness;
 pub mod lifecycle;
 pub mod overflow;
+pub mod owned;
 pub mod pattern;
 pub mod pool;
 pub mod precommit;
@@ -73,6 +74,17 @@ unsafe impl Sync for Channel {}
 pub struct ReaderState {
     observed_epoch: u32,
     last_read: Option<u64>,
+}
+
+impl Default for ReaderState {
+    /// Empty cursor before any observation; channel reads refresh the epoch.
+    /// REQ: REQ-CORE-011.
+    fn default() -> Self {
+        Self {
+            observed_epoch: 0,
+            last_read: None,
+        }
+    }
 }
 
 /// Read outcome (cursor-delivery §Data Structures).

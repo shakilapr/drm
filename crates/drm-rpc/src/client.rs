@@ -7,7 +7,7 @@
 //! terminal is dropped as stale by cid (`I-RPC3`).
 //! REQ: REQ-OPS-012, REQ-OPS-013, REQ-OPS-023, REQ-OPS-025.
 
-use drm_core::channel::{ReadOutcome, ReaderState};
+use drm_core::channel::{Channel, ReadOutcome, ReaderState};
 
 use crate::RpcTopic;
 use drm_types::Status;
@@ -93,9 +93,9 @@ pub struct RpcClient<'a> {
     session_nonce: u64,
     next_counter: u64,
     observed_session: u128,
-    request: &'a dyn RpcTopic,
-    cancel: &'a dyn RpcTopic,
-    event: &'a dyn RpcTopic,
+    request: Box<dyn RpcTopic + 'a>,
+    cancel: Box<dyn RpcTopic + 'a>,
+    event: Box<dyn RpcTopic + 'a>,
     event_state: ReaderState,
     event_epoch: u32,
     waiters: Vec<Option<Waiter>>,
@@ -112,6 +112,29 @@ pub struct RpcClient<'a> {
 }
 
 impl<'a> RpcClient<'a> {
+    /// Convenience constructor for in-process `Channel` topics.
+    /// REQ: REQ-OPS-012.
+    ///
+    /// # Errors
+    /// As [`RpcClient::new`].
+    pub fn new_channels(
+        client_id: u32,
+        session_nonce: u64,
+        request: &'a Channel,
+        cancel: &'a Channel,
+        event: &'a Channel,
+        max_in_flight: usize,
+    ) -> Result<Self, RpcError> {
+        Self::new(
+            client_id,
+            session_nonce,
+            Box::new(request),
+            Box::new(cancel),
+            Box::new(event),
+            max_in_flight,
+        )
+    }
+
     /// Builds a client over an existing correlated topic pair set.
     /// `max_in_flight` fixes the correlation-table capacity (`I-RPC6`).
     /// REQ: REQ-OPS-012, REQ-OPS-021.
@@ -122,9 +145,9 @@ impl<'a> RpcClient<'a> {
     pub fn new(
         client_id: u32,
         session_nonce: u64,
-        request: &'a dyn RpcTopic,
-        cancel: &'a dyn RpcTopic,
-        event: &'a dyn RpcTopic,
+        request: Box<dyn RpcTopic + 'a>,
+        cancel: Box<dyn RpcTopic + 'a>,
+        event: Box<dyn RpcTopic + 'a>,
         max_in_flight: usize,
     ) -> Result<Self, RpcError> {
         if max_in_flight == 0 {
@@ -140,6 +163,8 @@ impl<'a> RpcClient<'a> {
             usize::try_from(event.sample_max())
                 .map_err(|_| RpcError::Status(Status::InvalidConfig))?
         ];
+        let event_state = event.reader();
+        let event_epoch = event.epoch();
         Ok(Self {
             client_id,
             session_nonce,
@@ -148,8 +173,8 @@ impl<'a> RpcClient<'a> {
             request,
             cancel,
             event,
-            event_state: event.reader(),
-            event_epoch: event.epoch(),
+            event_state,
+            event_epoch,
             waiters: (0..max_in_flight).map(|_| None).collect(),
             stale_event_count: 0,
             invalid_order_count: 0,

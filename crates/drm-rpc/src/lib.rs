@@ -33,6 +33,7 @@ pub mod server;
 pub use action::{ActionContext, ActionExec, ActionState, ActionStep, Phase};
 
 use drm_core::channel::attached::AttachedChannel;
+use drm_core::channel::owned::OwnedAttachedTopic;
 use drm_core::channel::{Channel, ReadOutcome, ReaderState};
 use drm_types::Status;
 
@@ -93,6 +94,42 @@ impl RpcTopic for AttachedChannel<'_> {
     }
     fn read_next(&self, state: &mut ReaderState, dst: &mut [u8]) -> Result<ReadOutcome, Status> {
         self.read_next(state, dst)
+    }
+}
+
+impl RpcTopic for OwnedAttachedTopic {
+    fn sample_max(&self) -> u64 {
+        self.sample_max().unwrap_or(0)
+    }
+    fn epoch(&self) -> u32 {
+        self.epoch().unwrap_or(0)
+    }
+    fn reader(&self) -> ReaderState {
+        self.reader().unwrap_or_else(|_| ReaderState::default())
+    }
+    fn publish(&self, src: &[u8]) -> Result<u64, Status> {
+        self.publish(src)
+    }
+    fn read_next(&self, state: &mut ReaderState, dst: &mut [u8]) -> Result<ReadOutcome, Status> {
+        self.read_next(state, dst)
+    }
+}
+
+impl<T: RpcTopic + ?Sized> RpcTopic for &T {
+    fn sample_max(&self) -> u64 {
+        (**self).sample_max()
+    }
+    fn epoch(&self) -> u32 {
+        (**self).epoch()
+    }
+    fn reader(&self) -> ReaderState {
+        (**self).reader()
+    }
+    fn publish(&self, src: &[u8]) -> Result<u64, Status> {
+        (**self).publish(src)
+    }
+    fn read_next(&self, state: &mut ReaderState, dst: &mut [u8]) -> Result<ReadOutcome, Status> {
+        (**self).read_next(state, dst)
     }
 }
 

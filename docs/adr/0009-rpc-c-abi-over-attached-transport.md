@@ -87,10 +87,21 @@ Chosen: **Option A**.
 
 - `drm-rpc`'s public constructors gain a transport parameter (source-compatible
   for `&Channel` callers through a trait object/coercion where possible).
-- C ABI handles borrow three attached endpoints; the C contract must state that
-  those endpoints outlive the RPC handle.
+- C ABI handles own their attached segments, so `drm_rpc_client_open` /
+  `drm_rpc_server_open` create or attach the request/cancel/event topics and the
+  `*_close` calls release them; a bridge must close in reverse dependency order.
 - Action callbacks in C cannot capture state; per-server state must be passed
   explicitly or held by the caller.
+
+### Status
+
+- Implemented: transport-generic engine (`RpcTopic` over `Channel`,
+  `AttachedChannel`, `OwnedAttachedTopic`), unary C ABI
+  (`drm_rpc_client_open`/`_call`/`_close`, `drm_rpc_server_open`/`_step`/`_close`
+  in `drm.h`), and attached-transport proof (`attached_transport`,
+  `rpc_abi_service_round_trip`).
+- Open: C ABI action phase callbacks, ROS bridge service/action mapping, and a
+  ROS-host end-to-end service/action test.
 
 ## Confirmation
 

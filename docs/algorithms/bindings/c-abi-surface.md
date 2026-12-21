@@ -432,3 +432,18 @@ slot and required-ack floors gating `reject` retirement. Test:
 `attached_borrow_hazard_and_claim_lifecycle`,
 `attached_required_ack_gates_reject_publish`
 (`crates/drm-core/tests/attached_safety.rs`).
+
+## RPC services/actions (ADR-0009)
+
+Append-only group over the attached data path (three topics per endpoint:
+`request`, `cancel`, `event`); handles own their segments and close symmetrically.
+
+| Export | Behaviour |
+|---|---|
+| `drm_rpc_topic_config` | Per-topic segment/topic/lock/hashes/handle/capacity/depth/pool/overflow/timeout/alignment |
+| `drm_rpc_client_open` / `drm_rpc_client_close` | Opens request/cancel publishers + event consumer; correlation session identity; null handle rules as other groups |
+| `drm_rpc_call` | Submit request, pump event stream, return terminal payload; optional co-located server pointer advances a server during the call; `timeout_ns == 0` = no deadline; small response buffer ⇒ `DRM_ERR_INVALID_ARG` with needed length in `*out_len` |
+| `drm_rpc_server_open` / `drm_rpc_server_step` / `drm_rpc_server_close` | Opens request/cancel consumers + event publisher for one client id; C unary handler callback returns terminal status/payload; `step` runs one reactor + bounded worker iteration |
+
+Test: `rpc_abi_service_round_trip` (`crates/drm-ffi/tests/rpc_abi.rs`) and
+`attached_channel_is_an_rpc_topic` (`crates/drm-rpc/tests/attached_transport.rs`).
