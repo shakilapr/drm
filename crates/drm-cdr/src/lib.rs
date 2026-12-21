@@ -206,6 +206,31 @@ impl<'a> CdrReader<'a> {
         core::str::from_utf8(text).map_err(|_| CdrError::InvalidString)
     }
 
+    /// Reads a CDR `wstring` (ROS 2 Fast-CDR profile: `u32` count of UTF-16
+    /// code units, then `count * 2` little-endian bytes, no terminating NUL)
+    /// and decodes it to UTF-8.
+    ///
+    /// # Errors
+    /// Returns [`CdrError::InvalidString`] for invalid UTF-16 or a lone
+    /// surrogate and [`CdrError::Truncated`] for a short payload.
+    /// REQ: REQ-BIND-028, REQ-TOOL-087.
+    #[cfg(feature = "alloc")]
+    pub fn read_wstring(&mut self) -> Result<String, CdrError> {
+        let count = usize::try_from(self.read_u32()?).map_err(|_| CdrError::LengthOverflow)?;
+        let bytes_len = count.checked_mul(2).ok_or(CdrError::LengthOverflow)?;
+        let bytes = self.take(2, bytes_len)?;
+        let mut units = Vec::with_capacity(count);
+        for chunk in bytes.chunks_exact(2) {
+            units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        let mut out = String::new();
+        for ch in char::decode_utf16(units) {
+            let c = ch.map_err(|_| CdrError::InvalidString)?;
+            out.push(c);
+        }
+        Ok(out)
+    }
+
     /// Reads a sequence count (`u32`) without touching the elements.
     /// REQ: REQ-BIND-028.
     pub fn read_sequence_len(&mut self) -> Result<usize, CdrError> {

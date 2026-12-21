@@ -34,8 +34,9 @@ struct Translation { topic, topic_stem, package, message, schema,
 | ROS 2 construct | DRM schema |
 |---|---|
 | `bool`/`int8`/`uint8`/`byte`/`char`/`int16`/`uint16`/`int32`/`uint32`/`int64`/`uint64`/`float32`/`float64` | matching primitive (`byte`/`char` → `u8`) |
-| `string`, `wstring` | `string[P.string_bound]` |
+| `string`, `wstring` | `string[P.string_bound]` (`wstring` CDR is UTF-16 decoded to UTF-8) |
 | `string<=N` | `string[N]` |
+| `time`, `duration` (legacy aliases) | `builtin_interfaces/Time`, `builtin_interfaces/Duration` records |
 | nested message (`pkg/Msg`, `Msg`, `Header`, `Time`, `Duration`) | named record `record <Pkg><Msg> { ... }`, declared in dependency order |
 | `T[N]` | `T[N]` (or `Rec[N]` / `string[M][N]`) |
 | `T[<=N]` | `T[<=N]` (or `Rec[<=N]` / `string[M][<=N]`) |
@@ -47,9 +48,9 @@ Defaults: `string_bound=64`, `string_array_elem=64`, `string_array_count=64`,
 `array_bound=64`, `record_array_bound=16`, `bytes_bound=65536`. Every bound is
 overridable on the CLI. Translation rejects (explicit error, never silent):
 recursive message graphs (`Recursive`), multi-dimensional arrays and field-less
-nested messages (`Unsupported`), zero bounds (`InvalidBound`), unknown messages
-(`UnknownMessage`), and a generated schema that fails parser validation
-(`InvalidSchema`).
+nested messages (`Unsupported`), zero bounds (`InvalidBound`), malformed string
+bounds (`Parse`), unknown messages (`UnknownMessage`), and a generated schema
+that fails parser validation (`InvalidSchema`).
 
 ## Functions
 
@@ -104,5 +105,6 @@ any failed. Explicit targets fail on the first error.
 | `joint_state_cdr_reads_as_native_drm_fields` | CDR→canonical→typed DRM decode; truncation/trailing/over-bound/over-long errors |
 | `path_cdr_reads_as_native_drm_fields` | nested record array (`PoseStamped[]` → `Pose` → `Point`/`Quaternion`) |
 | `laser_scan_and_image_translate` | policy bounds applied (`f32[<=N]`, `bytes[<=N]`) |
+| `wide_string_and_time_alias_translate` | `wstring` UTF-16 CDR → canonical UTF-8, legacy `time`/`duration` aliases |
 | `load_dir_scans_message_tree` | `<pkg>/msg/*.msg` discovery |
 | `drm-cli ros2::import_writes_schema_and_mapping` | CLI writes `.drm` + mapping files |

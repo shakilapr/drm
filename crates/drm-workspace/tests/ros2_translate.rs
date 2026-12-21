@@ -80,6 +80,12 @@ mod ros2_translate {
                 "Bounded",
                 "string<=16 label\nuint8[<=8] blob\nfloat32[4] vec\nuint8 STATUS_OK=0\nuint8 status\n",
             ),
+            (
+                "demo_msgs",
+                "Wide",
+                "wstring<=32 label\nwstring[] names\ntime stamp\nduration period\n",
+            ),
+            ("bad_msgs", "BadBound", "string<=abc label\n"),
             ("loop_msgs", "A", "loop_msgs/B b\n"),
             ("loop_msgs", "B", "loop_msgs/A a\n"),
             ("bad_msgs", "Multi", "float64[2][3] m\n"),
@@ -198,6 +204,47 @@ fn main() {{
         assert!(!tr.schema.contains("STATUS_OK"), "{}", tr.schema);
     }
 
+    /// REQ: REQ-TOOL-087 — `wstring` (UTF-16 CDR) and legacy `time`/`duration`
+    /// aliases translate and decode end to end.
+    #[test]
+    fn wide_string_and_time_alias_translate() {
+        let store = fixture_store();
+        let tr = translate(&store, "demo_msgs/Wide", &BoundsPolicy::default())
+            .unwrap_or_else(|e| unreachable!("translate: {e}"));
+        assert!(tr.schema.contains("label: string[32]"), "{}", tr.schema);
+        assert!(
+            tr.schema.contains("names: string[64][<=64]"),
+            "{}",
+            tr.schema
+        );
+        assert!(
+            tr.rust_mapping.contains("read_wstring"),
+            "{}",
+            tr.rust_mapping
+        );
+        let root = scratch("wide");
+        let (target, mapping) = generate(&tr, &root);
+        let body = r#"
+    let mut w = W::new();
+    w.u32(5);
+    for u in "héllo".encode_utf16() { w.b.extend_from_slice(&u.to_le_bytes()); }
+    w.u32(1);
+    w.u32(2);
+    w.b.push(b'a');
+    w.b.push(0);
+    w.i32(1);
+    w.u32(2);
+    w.i32(3);
+    w.u32(4);
+    let mut dst = [0u8; mapping::SAMPLE_MAX];
+    let n = mapping::cdr_to_drm(&w.b, &mut dst).expect("cdr_to_drm");
+    let _decoded = topic::decode(&dst[..n]).expect("decode");
+    assert!(dst.windows(6).any(|win| win == "héllo".as_bytes()));
+"#;
+        compile_and_run(&root, &target, &mapping, body, "wide");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// REQ: REQ-TOOL-087 — explicit failures for recursive/unsupported/unknown.
     #[test]
     fn translator_reports_explicit_errors() {
@@ -220,6 +267,10 @@ fn main() {{
         match translate(&store, "sensor_msgs/JointState", &zero) {
             Err(Ros2Error::InvalidBound(_)) => {}
             other => unreachable!("expected invalid bound, got {other:?}"),
+        }
+        match translate(&store, "bad_msgs/BadBound", &policy) {
+            Err(Ros2Error::Parse { .. }) => {}
+            other => unreachable!("expected parse error for bad string bound, got {other:?}"),
         }
     }
 

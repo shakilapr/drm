@@ -137,10 +137,12 @@ pub enum RosArrayLen {
 pub enum RosType {
     /// Primitive scalar.
     Prim(RosPrim),
-    /// `string` / `wstring`, optionally bounded (`string<=N`).
+    /// `string` / `wstring`, optionally bounded (`string<=N` / `wstring<=N`).
     Str {
         /// Declared bound, if any.
         bound: Option<u32>,
+        /// `wstring` (CDR UTF-16) rather than UTF-8 `string`.
+        wide: bool,
     },
     /// Array of an element type.
     Array {
@@ -379,7 +381,7 @@ pub fn parse_msg(package: &str, name: &str, text: &str) -> Result<RosMessage, Ro
 
 fn parse_type(tok: &str, current_package: &str) -> Result<RosType, Ros2Error> {
     let (base, len) = parse_array_suffix(tok)?;
-    let (base, str_bound) = parse_string_bound(&base);
+    let (base, str_bound) = parse_string_bound(&base)?;
     let elem = match base.as_str() {
         "bool" => RosType::Prim(RosPrim::Bool),
         "int8" => RosType::Prim(RosPrim::I8),
@@ -392,7 +394,16 @@ fn parse_type(tok: &str, current_package: &str) -> Result<RosType, Ros2Error> {
         "uint64" => RosType::Prim(RosPrim::U64),
         "float32" => RosType::Prim(RosPrim::F32),
         "float64" => RosType::Prim(RosPrim::F64),
-        "string" | "wstring" => RosType::Str { bound: str_bound },
+        "string" => RosType::Str {
+            bound: str_bound,
+            wide: false,
+        },
+        "wstring" => RosType::Str {
+            bound: str_bound,
+            wide: true,
+        },
+        "time" => RosType::Message("builtin_interfaces/Time".to_string()),
+        "duration" => RosType::Message("builtin_interfaces/Duration".to_string()),
         _ => RosType::Message(resolve_message(&base, current_package)),
     };
     Ok(match len {
@@ -432,13 +443,18 @@ fn parse_array_suffix(tok: &str) -> Result<(String, Option<RosArrayLen>), Ros2Er
     Ok((base, Some(len)))
 }
 
-fn parse_string_bound(base: &str) -> (String, Option<u32>) {
+fn parse_string_bound(base: &str) -> Result<(String, Option<u32>), Ros2Error> {
     if let Some((name, bound)) = base.split_once("<=")
         && (name == "string" || name == "wstring")
     {
-        return (name.to_string(), bound.parse::<u32>().ok());
+        let parsed = bound.trim().parse::<u32>().map_err(|_| Ros2Error::Parse {
+            message: String::new(),
+            line: 0,
+            reason: format!("invalid string bound in `{base}`"),
+        })?;
+        return Ok((name.to_string(), Some(parsed)));
     }
-    (base.to_string(), None)
+    Ok((base.to_string(), None))
 }
 
 fn parse_bound(s: &str, tok: &str) -> Result<u32, Ros2Error> {
@@ -651,7 +667,7 @@ fn drm_type(
     };
     Ok(match ty {
         RosType::Prim(p) => p.drm().as_str().to_string(),
-        RosType::Str { bound: b } => {
+        RosType::Str { bound: b, .. } => {
             let max = bound(b.unwrap_or(policy.string_bound), "string bound")?;
             format!("string[{max}]")
         }
@@ -685,7 +701,7 @@ fn drm_type(
                     }
                 }
             }
-            RosType::Str { bound: elem_b } => {
+            RosType::Str { bound: elem_b, .. } => {
                 let elem_max = bound(
                     elem_b.unwrap_or(policy.string_array_elem),
                     "string-array element bound",
@@ -930,16 +946,17 @@ fn emit_reader(
     }
     let _ = writeln!(s, "    let mut cursor: usize = {};", layout.header_end);
     let vars = variable_infos(drm_fields, layout, &topic_file.records);
-    for (i, (_ros_field, drm_field)) in msg.fields.iter().zip(drm_fields).enumerate() {
+    for (i, (ros_field, drm_field)) in msg.fields.iter().zip(drm_fields).enumerate() {
+        let wide = ros_str_wide(&ros_field.ty);
         if let Some(var) = vars.iter().find(|v| v.field_index == i) {
-            emit_variable_field(s, &drm_field.ty, var, record_idents)?;
+            emit_variable_field(s, &drm_field.ty, var, record_idents, wide)?;
         } else {
             let off = layout
                 .members
                 .iter()
                 .find(|m| m.region == Region::Header && m.name == drm_field.name)
                 .map_or(0, |m| m.offset);
-            emit_fixed_field(s, &drm_field.ty, off, topic_file)?;
+            emit_fixed_field(s, &drm_field.ty, off, topic_file, wide)?;
         }
     }
     if is_top {
@@ -985,11 +1002,23 @@ fn prim_put(p: Prim) -> &'static str {
     }
 }
 
+/// Whether a ROS field is a `wstring` (or an array of `wstring`), which CDR
+/// encodes as UTF-16 rather than UTF-8.
+/// REQ: REQ-TOOL-087.
+fn ros_str_wide(ty: &RosType) -> bool {
+    match ty {
+        RosType::Str { wide, .. } => *wide,
+        RosType::Array { elem, .. } => matches!(elem.as_ref(), RosType::Str { wide: true, .. }),
+        RosType::Prim(_) | RosType::Message(_) => false,
+    }
+}
+
 fn emit_fixed_field(
     s: &mut String,
     ty: &Type,
     off: u64,
     topic_file: &TopicFile,
+    wide: bool,
 ) -> Result<(), Ros2Error> {
     match ty {
         Type::Prim(p) => {
@@ -1033,8 +1062,9 @@ fn emit_fixed_field(
         }
         Type::StringFixedArray { elem_max, n } => {
             let stride = string_slot_stride(*elem_max).unwrap_or(0);
+            let read = if wide { "read_wstring" } else { "read_string" };
             let _ = writeln!(s, "    for _i in 0..{n}u64 {{");
-            let _ = writeln!(s, "        let _s = r.read_string()?;");
+            let _ = writeln!(s, "        let _s = r.{read}()?;");
             let _ = writeln!(s, "        let _b = _s.as_bytes();");
             let _ = writeln!(
                 s,
@@ -1057,11 +1087,13 @@ fn emit_fixed_field(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn emit_variable_field(
     s: &mut String,
     ty: &Type,
     var: &VarInfo,
     _record_idents: &BTreeMap<String, String>,
+    wide: bool,
 ) -> Result<(), Ros2Error> {
     let desc = var.desc_off;
     let multi = var.multi;
@@ -1077,7 +1109,8 @@ fn emit_variable_field(
     };
     match ty {
         Type::String { .. } => {
-            let _ = writeln!(s, "    let _s = r.read_string()?;");
+            let read = if wide { "read_wstring" } else { "read_string" };
+            let _ = writeln!(s, "    let _s = r.{read}()?;");
             let _ = writeln!(s, "    let _b = _s.as_bytes();");
             let _ = writeln!(s, "    let cnt = _b.len();");
             let _ = writeln!(
@@ -1134,6 +1167,7 @@ fn emit_variable_field(
             let _ = writeln!(s, "    cursor = _off + cnt * {es}usize;");
         }
         Type::StringBoundedArray { elem_max, .. } => {
+            let read = if wide { "read_wstring" } else { "read_string" };
             let _ = writeln!(s, "    let cnt = r.read_sequence_len()?;");
             let _ = writeln!(
                 s,
@@ -1141,7 +1175,7 @@ fn emit_variable_field(
             );
             emit_desc(s);
             let _ = writeln!(s, "    for _i in 0..cnt {{");
-            let _ = writeln!(s, "        let _s = r.read_string()?;");
+            let _ = writeln!(s, "        let _s = r.{read}()?;");
             let _ = writeln!(s, "        let _b = _s.as_bytes();");
             let _ = writeln!(
                 s,
