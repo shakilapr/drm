@@ -22,7 +22,7 @@ Status legend: `done` · `in progress` · `pending`.
 | 2 | Complete attached-channel bindings and safety (C, C++, Rust, Python) | `pending` |
 | 3 | First ROS 2 bridge MVP (generic serialized publish/subscribe) | `done` |
 | 4 | Native bounded composite types (records, arrays of records, arrays of strings) | `done` |
-| 5 | Typed ROS ↔ DRM conversion (build-time translator) | `pending` |
+| 5 | Typed ROS ↔ DRM conversion (build-time translator) | `done` |
 | 6 | DRM Spatial ↔ tf2 interoperability | `pending` |
 | 7 | Higher-level ROS compatibility (RViz, Nav2, MoveIt 2, ros2_control, SLAM, rosbag2/Foxglove) | `pending` |
 | 8 | Hardening and performance | `pending` |
@@ -164,13 +164,24 @@ Acceptance, each verified (`crates/drm-workspace/tests/composite_types.rs`):
 | Invalid record schemas diagnosed | `record_diagnostics` (`duplicate-record`, `record-empty`, `unknown-type`, `unterminated-record`) |
 | 896-interface audit reclassification | the 322 record/string-array interfaces are expressible where a finite bound is assigned; remaining exclusions are only schemas without a usable finite bound |
 
-## Phase 5 — Typed ROS conversion — `pending`
+## Phase 5 — Typed ROS conversion — `done`
 
+Algorithm: [ros2-translator.md](../algorithms/toolchain/ros2-translator.md).
 Build-time translator from ROS interface definitions to DRM-compatible schemas,
 generating field-mapping code (no runtime reflection in `drm-core`). Handles
 nested records, bounded sequences, string encoding, numeric conversions, explicit
-limits. Acceptance: a native DRM application reads fields of a ROS-originated
-`JointState`/`Path` without interpreting CDR; failures return explicit errors.
+limits (`drm ros2 import`, crate `drm-workspace::ros2`).
+
+Acceptance, each verified (`crates/drm-workspace/tests/ros2_translate.rs`,
+`crates/drm-cli/src/ros2.rs`):
+
+| Criterion | Evidence |
+|---|---|
+| Native DRM application reads ROS-originated `JointState`/`Path` fields without interpreting CDR | `joint_state_cdr_reads_as_native_drm_fields`, `path_cdr_reads_as_native_drm_fields` (generated mapping compiled with `drm-cdr`, payload decoded into generated DRM struct) |
+| Failures return explicit errors | truncation, trailing bytes, over-bound sequence count, over-long string → `CdrError`; recursive/multi-dimensional/unknown/zero-bound → `Ros2Error` |
+| Bounded syntax and constants handled | `parses_ros2_bounded_syntax_and_constants` |
+| Policy bounds applied per message | `laser_scan_and_image_translate` |
+| Any current ROS 2 package translates | 123 messages across 10 installed packages (`std_msgs`, `geometry_msgs`, `sensor_msgs`, `nav_msgs`, `diagnostic_msgs`, `visualization_msgs`, `trajectory_msgs`, `shape_msgs`, `stereo_msgs`, `builtin_interfaces`) translated and `drm build` generated 492 artifacts |
 
 ## Phase 6 — Spatial ↔ tf2 — `pending`
 

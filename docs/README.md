@@ -12,7 +12,7 @@ Precedence (codebase.md): architecture docs > work-plan > codebase.md.
 
 - [work-plan.md](../work-plan.md) — 24-month, 34-phase program.
 - [work-plan/](work-plan/) — weekly execution plans and monthly metrics.
-- [algorithms/](algorithms/) — canonical subsystem pseudocode (36 docs).
+- [algorithms/](algorithms/) — canonical subsystem pseudocode (37 docs).
 - [req/](req/) — requirement registry (`registry.csv`) and schema.
 - [adr/](adr/) — decision records.
 - [spec/](spec/) — derived component specs (non-normative).

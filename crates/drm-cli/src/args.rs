@@ -105,6 +105,18 @@ pub enum Command {
         /// Whether the workspace is trusted (unlocks Build/Run/mutations).
         trusted: bool,
     },
+    /// `drm ros2 import <msg-root> <pkg/Msg>... [--out <dir>]` — build-time
+    /// ROS 2 message translator (Phase 5). REQ: REQ-TOOL-087.
+    Ros2Import {
+        /// Root directory containing `<pkg>/msg/*.msg` definitions.
+        root: String,
+        /// Message targets (`pkg/Msg`, `pkg/msg/Msg`, or `pkg/*`).
+        targets: Vec<String>,
+        /// Output workspace root (defaults to `--workspace`).
+        out: Option<String>,
+        /// Bounds policy for unbounded ROS constructs.
+        policy: drm_workspace::ros2::BoundsPolicy,
+    },
     /// `drm help` / `-h` / `--help` / no arguments.
     Help,
 }
@@ -137,6 +149,7 @@ Usage:
   drm [--workspace <dir>] hz <topic>
   drm [--workspace <dir>] log [<topic>] [--level <level>]
   drm [--workspace <dir>] studio --stdio [--trust]
+  drm [--workspace <dir>] ros2 import <msg-root> <pkg/Msg|pkg/*>... [--out <dir>]
   drm [--workspace <dir>] help
 
 Options:
@@ -149,6 +162,13 @@ Options:
   --stdio                 `studio`: speak JSON-RPC over stdin/stdout
   --trust                 `studio`: mark the workspace trusted (unlocks writes)
   --verify, --strict      `build`: run the full verifier (V-SCH…V-REC)
+  --out <dir>             `ros2 import`: output workspace root (default --workspace)
+  --string-bound <n>      `ros2 import`: default string[N] capacity (64)
+  --array-bound <n>       `ros2 import`: default primitive array bound (64)
+  --bytes-bound <n>       `ros2 import`: default uint8[] blob capacity (65536)
+  --string-array-elem <n> `ros2 import`: default string-array element capacity (64)
+  --string-array-count <n>`ros2 import`: default string-array count bound (64)
+  --record-array-bound <n>`ros2 import`: default record-array count bound (16)
   -h, --help              Print this help
 ";
 
@@ -158,6 +178,7 @@ Options:
 /// # Errors
 /// A human-readable message when an option lacks its value, an option is
 /// unknown, or the positional shape is not one of the recognized commands.
+#[allow(clippy::too_many_lines)]
 pub fn parse(raw: &[String]) -> Result<Args, String> {
     let mut workspace = PathBuf::from(".");
     let mut positionals: Vec<String> = Vec::new();
@@ -171,11 +192,42 @@ pub fn parse(raw: &[String]) -> Result<Args, String> {
     let mut trust = false;
     let mut strict = false;
     let mut level = String::from("info");
+    let mut out: Option<String> = None;
+    let mut policy = drm_workspace::ros2::BoundsPolicy::default();
 
     let mut i = 0;
     while i < raw.len() {
         let arg = raw[i].as_str();
         match arg {
+            "--out" => {
+                let v = raw
+                    .get(i + 1)
+                    .ok_or_else(|| format!("`{arg}` requires a path"))?;
+                out = Some(v.clone());
+                i += 2;
+            }
+            "--string-bound"
+            | "--array-bound"
+            | "--bytes-bound"
+            | "--string-array-elem"
+            | "--string-array-count"
+            | "--record-array-bound" => {
+                let v = raw
+                    .get(i + 1)
+                    .ok_or_else(|| format!("`{arg}` requires a number"))?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("`{arg}` expects an unsigned integer, got `{v}`"))?;
+                match arg {
+                    "--string-bound" => policy.string_bound = n,
+                    "--array-bound" => policy.array_bound = n,
+                    "--bytes-bound" => policy.bytes_bound = n,
+                    "--string-array-elem" => policy.string_array_elem = n,
+                    "--string-array-count" => policy.string_array_count = n,
+                    _ => policy.record_array_bound = n,
+                }
+                i += 2;
+            }
             "--workspace" | "-C" => {
                 let v = raw
                     .get(i + 1)
@@ -255,6 +307,8 @@ pub fn parse(raw: &[String]) -> Result<Args, String> {
             targets,
             consume,
             publish,
+            out,
+            policy,
         },
     )?;
     Ok(Args { workspace, command })
@@ -275,10 +329,13 @@ struct Flags {
     targets: Vec<String>,
     consume: Option<String>,
     publish: Option<String>,
+    out: Option<String>,
+    policy: drm_workspace::ros2::BoundsPolicy,
 }
 
 /// Maps positionals + collected flags into a [`Command`].
 /// REQ: REQ-TOOL-037, REQ-TOOL-038, REQ-TOOL-012, REQ-OPS-003.
+#[allow(clippy::too_many_lines)]
 fn build_command(positionals: &[String], flags: Flags) -> Result<Command, String> {
     let Flags {
         yes,
@@ -291,6 +348,8 @@ fn build_command(positionals: &[String], flags: Flags) -> Result<Command, String
         targets,
         consume,
         publish,
+        out,
+        policy,
     } = flags;
     match positionals.first().map(String::as_str) {
         Some("ids") => match positionals.get(1).map(String::as_str) {
@@ -363,6 +422,25 @@ fn build_command(positionals: &[String], flags: Flags) -> Result<Command, String
             } else {
                 Err("`studio` requires `--stdio` (no HTTP server, no ports)".to_string())
             }
+        }
+        Some("ros2") => {
+            if positionals.get(1).map(String::as_str) != Some("import") {
+                return Err("`ros2` requires the `import` subcommand".to_string());
+            }
+            let root = positionals
+                .get(2)
+                .cloned()
+                .ok_or_else(|| "`ros2 import` requires a <msg-root>".to_string())?;
+            let ros_targets = positionals[3.min(positionals.len())..].to_vec();
+            if ros_targets.is_empty() {
+                return Err("`ros2 import` requires at least one <pkg/Msg> target".to_string());
+            }
+            Ok(Command::Ros2Import {
+                root,
+                targets: ros_targets,
+                out,
+                policy,
+            })
         }
         Some("help") | None => Ok(Command::Help),
         Some(other) => Err(format!("unknown command `{other}`")),

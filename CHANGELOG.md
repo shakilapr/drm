@@ -11,6 +11,14 @@ Sections are dated when tagged; dateless sections have not been tagged.
 
 ### Added
 
+- ROS 2 integration Phase 5 (typed ROS conversion): `drm ros2 import` translates
+  `.msg` definitions into DRM `.drm` schemas (named records, bounded sequences,
+  explicit bounds policy) and generates straight-line Rust CDR-to-canonical
+  mapping code. A native DRM application reads `JointState`/`Path` fields
+  without interpreting CDR; malformed, truncated, trailing, or over-bound
+  payloads return explicit `CdrError`s. 123 messages across 10 packages on the
+  ROS fixture tree translate and build (492 generated artifacts).
+  (`crates/drm-workspace/src/ros2/`, `crates/drm-workspace/tests/ros2_translate.rs`.)
 - ROS 2 integration Phase 4 (native bounded composite types): `.drm` gains
   named records (`record Name { ... }`), bounded arrays of records
   (`Rec[N]`/`Rec[<=N]`), and bounded arrays of strings

@@ -34,6 +34,10 @@ pub enum CdrError {
     InvalidBool,
     /// A string was not valid UTF-8 or lacked its terminating NUL.
     InvalidString,
+    /// A decoded length or count exceeds the declared DRM bound.
+    BoundExceeded,
+    /// Bytes remain after the complete message was decoded.
+    TrailingBytes,
 }
 
 impl core::fmt::Display for CdrError {
@@ -44,6 +48,8 @@ impl core::fmt::Display for CdrError {
             Self::LengthOverflow => "CDR length overflow",
             Self::InvalidBool => "invalid CDR bool",
             Self::InvalidString => "invalid CDR string",
+            Self::BoundExceeded => "CDR value exceeds declared bound",
+            Self::TrailingBytes => "trailing bytes after CDR message",
         };
         f.write_str(text)
     }

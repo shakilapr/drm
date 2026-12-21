@@ -27,7 +27,7 @@ renaming work is [Part 2](#part-2--what-renaming-does-fix).
 | 1 | Topic paths cannot match: DRM requires `package/stem` lowercase, always 2 segments; ROS allows `/a/b/c` and uppercase | DRM schema + discovery | **Fixed** — depth and case now allowed, case collision refused |
 | 2 | No record type, no array-of-record, no array-of-strings | DRM schema grammar | **Fixed** — records (`record X { ... }`), record arrays (`X[N]`/`X[<=N]`), and string arrays (`string[M][N]`/`string[M][<=N]`) are first-class bounded types with canonical layouts and generated codecs |
 | 3 | No services or actions in the C ABI (279 + 41 unreachable) | DRM C ABI | **No** — missing capability, untouched |
-| 4 | Payload bound is static and per-topic; ROS messages are unbounded | DRM model vs ROS | **No** — needs a bound chosen per topic, and the bound is a real memory cost |
+| 4 | Payload bound is static and per-topic; ROS messages are unbounded | DRM model vs ROS | **Addressed** — the Phase 5 translator assigns explicit bounds per message/field from a `BoundsPolicy` (CLI-overridable); the static per-topic bound remains the DRM memory model by design |
 | 5 | QoS: a RELIABLE subscriber silently receives nothing from a BEST_EFFORT publisher, which is the default for every sensor driver | bridge default | **Fixed** — subscriptions default BEST_EFFORT |
 | 6 | tf2 cannot be replaced: `/tf` is federated (N publishers), DRM is single-writer per topic; and DRM Spatial is Rust-only, not in the C ABI | DRM runtime + ABI | No |
 | 7 | A DRM application cannot decode a bridged payload — no CDR codec anywhere in the repo | DRM core | **Fixed** — `drm-cdr` decodes CDR_LE with a LaserScan example |

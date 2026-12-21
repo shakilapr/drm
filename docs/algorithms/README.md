@@ -14,7 +14,7 @@ Canonical pseudocode for every DRM subsystem, grouped by module. Implementation 
 
 ## Index
 
-All 36 algorithm documents are **written**. Grouped by module; three cross-cutting docs sit at the root.
+All 37 algorithm documents are **written**. Grouped by module; three cross-cutting docs sit at the root.
 
 ### Shared (cross-cutting)
 

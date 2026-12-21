@@ -28,6 +28,7 @@ pub mod hz;
 pub mod ids;
 pub mod info;
 pub mod log;
+pub mod ros2;
 pub mod studio;
 pub mod ws;
 
@@ -70,6 +71,12 @@ pub fn run(raw: &[String]) -> Result<(), CliError> {
         Command::Hz { topic } => hz::run(&args.workspace, &topic),
         Command::Log { topic, level } => log::run(&args.workspace, topic.as_deref(), &level),
         Command::Studio { trusted } => studio::run(&args.workspace, trusted),
+        Command::Ros2Import {
+            root,
+            targets,
+            out,
+            policy,
+        } => ros2::run(&args.workspace, &root, &targets, out.as_deref(), &policy),
     }
 }
 
