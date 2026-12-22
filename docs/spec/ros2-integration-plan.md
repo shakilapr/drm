@@ -273,4 +273,6 @@ Current evidence on ROS 2 Jazzy:
 | Builds and loads via `RMW_IMPLEMENTATION` | `tests/ros2_bridge/rmw_probe.sh` builds `librmw_drm_cpp.so` and runs `demo_nodes_cpp` with `RMW_IMPLEMENTATION=rmw_drm_cpp` |
 | Unmodified talker/listener exchange messages over DRM | `rmw_probe.sh`: listener-first real `demo_nodes_cpp talker`/`listener`, listener heard `Hello World: 1` and `:2` |
 | Undeclared topic / duplicate publisher refused | `rmw_probe.sh`: remapped `/undeclared` publisher fails; second `/chatter` publisher fails (`publisher attach failed` / single-writer) |
-| Unsupported RMW features reported | `rmw_feature_supported` subset; service/RPC transport is next slice |
+| ROS services over DRM | `rmw_service_probe.sh`: real `demo_nodes_cpp add_two_ints_server/client`, result `5` |
+| ROS actions over DRM incl. feedback/cancel | `rmw_action_probe.sh`: real rclpy `Fibonacci` action server/client; feedback `[7]`, result `[42]`, cancellation result `STATUS 5` and server `CANCELED` |
+| Unsupported RMW features reported | `rmw_feature_supported` subset; cross-process dynamic graph/multi-client service slots remain next hardening |

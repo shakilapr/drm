@@ -546,3 +546,8 @@ Retracted, corrected during this analysis: `tests/ros2_compat/README.md` says th
 round-trip harness "currently fails to compile" because generated code derives
 `Default` over `[u8; N]` arrays. It compiles and passes now
 (`ROS2_ROUNDTRIP pass=12 fail=0`) — the README is stale.
+
+
+RMW path update: `rmw_drm_cpp` runs unmodified ROS 2 nodes directly over declared DRM topics
+(`rmw_probe.sh`), services (`rmw_service_probe.sh`), and actions including feedback and
+cancellation (`rmw_action_probe.sh`), so package source edits are unnecessary.

@@ -33,10 +33,13 @@ a broker: each process opens DRM attached endpoints directly. The deployment
 manifest is authoritative; only declared topics are accepted. A second
 publisher on the same DRM topic is refused (single-writer), unless a separate
 explicit multiplexer owns the topic. CDR encoding/decoding stays in the adapter
-through ROS typesupport; DRM carries bounded serialized samples. ROS graph
-queries are synthesized from local entities and the deployment manifest; dynamic
-discovery beyond the manifest is explicitly unsupported. ROS services/actions
-remain an `rcl` protocol over RMW entities; unsupported RMW operations return
+through ROS typesupport; DRM carries bounded serialized samples. A ROS service
+maps to two declared DRM topics (request and response; one writer per
+direction). ROS actions stay the ROS action protocol (`rcl_action`) over these
+RMW services and topics, which carries goal, result, feedback, and cancel
+without bridge-specific action mappings. ROS graph queries are synthesized from
+local entities and the deployment manifest; dynamic discovery beyond the
+manifest is explicitly unsupported. Unsupported RMW operations return
 `RMW_RET_UNSUPPORTED`.
 
 `drm_bridge_ros2` remains the bridge process for mixed DDS/DRM deployments and

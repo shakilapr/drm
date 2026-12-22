@@ -625,9 +625,12 @@ nodes open DRM attached endpoints in-process through the public C ABI. The
 deployment manifest is authoritative; only declared topics are accepted, one
 publisher owns a DRM topic, and a second publisher is refused unless an explicit
 multiplexer owns the topic. ROS typesupport CDR is encoded/decoded inside the
-adapter; `drm-core` acquires no ROS or CDR dependency. Graph queries are
-synthesized from the manifest and local entities; unsupported RMW features
-return `RMW_RET_UNSUPPORTED`. The bridge process above remains the inter-domain
+adapter; `drm-core` acquires no ROS or CDR dependency. A ROS service maps to a
+declared paired request/response DRM topic (one writer per direction); ROS
+actions use the ROS action protocol (`rcl_action`) over those RMW services and
+topics, so goal, result, feedback, and cancel traverse the same boundary.
+Graph queries are synthesized from the manifest and local entities; unsupported
+RMW features return `RMW_RET_UNSUPPORTED`. The bridge process above remains the inter-domain
 path for DDS peers and tools.
 
 ## The DRM Compiler Architecture

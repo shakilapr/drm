@@ -126,11 +126,34 @@ struct DrmService {
   std::string name;
   std::string node_name;
   std::string node_ns;
+  const rosidl_service_type_support_t *ts = nullptr;
+  bool shell = false;
+  TopicCfg req_cfg;
+  TopicCfg resp_cfg;
+  drm_attached *req_consumer = nullptr;
+  drm_attached *resp_pub = nullptr;
+  std::mutex mu;
+  std::vector<uint8_t> pending;
+  bool has_pending = false;
+  uint64_t seq = 0;
 };
 
 struct DrmClient {
   DrmContextImpl *ctx = nullptr;
   std::string name;
+  std::string node_name;
+  std::string node_ns;
+  const rosidl_service_type_support_t *ts = nullptr;
+  bool shell = false;
+  TopicCfg req_cfg;
+  TopicCfg resp_cfg;
+  drm_attached *req_pub = nullptr;
+  drm_attached *resp_consumer = nullptr;
+  std::mutex mu;
+  std::vector<uint8_t> pending;
+  bool has_pending = false;
+  int64_t next_seq = 1;
+  int64_t last_seq = 0;
 };
 
 struct DrmWaitSet {
@@ -233,6 +256,28 @@ const TopicCfg *find_topic(const DrmContextImpl *ctx, const std::string &ros_top
   return nullptr;
 }
 
+bool ends_with(const std::string &s, const char *suffix) {
+  const size_t n = std::strlen(suffix);
+  return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+bool is_parameter_service(const std::string &name) {
+  return ends_with(name, "/get_parameters") || ends_with(name, "/get_parameter_types") ||
+         ends_with(name, "/set_parameters") || ends_with(name, "/set_parameters_atomically") ||
+         ends_with(name, "/list_parameters") || ends_with(name, "/describe_parameters") ||
+         ends_with(name, "/get_type_description") ||
+         ends_with(name, "/get_type_description_sources");
+}
+
+const TopicCfg *find_service_topic(const DrmContextImpl *ctx, const std::string &service_name,
+                                   const char *suffix) {
+  std::string key = service_name;
+  if (!key.empty() && key[0] == '/') key.erase(0, 1);
+  auto it = ctx->topics.find("ros/svc/" + key + "/" + suffix);
+  if (it != ctx->topics.end()) return &it->second;
+  return nullptr;
+}
+
 void trigger_graph(DrmContextImpl *ctx) {
   if (ctx == nullptr) return;
   for (auto *n : ctx->nodes) {
@@ -259,6 +304,7 @@ const message_type_support_callbacks_t *fastrtps_callbacks(
     const rosidl_message_type_support_t *ts) {
   if (ts == nullptr) return nullptr;
   const auto *fast = get_message_typesupport_handle(ts, "rosidl_typesupport_fastrtps_cpp");
+  if (fast == nullptr) fast = get_message_typesupport_handle(ts, "rosidl_typesupport_fastrtps_c");
   if (fast == nullptr || fast->data == nullptr) return nullptr;
   return static_cast<const message_type_support_callbacks_t *>(fast->data);
 }
@@ -354,6 +400,34 @@ bool poll_subscription(DrmSubscription *s) {
   }
   return false;
 }
+bool poll_consumer(drm_attached *&handle, const TopicCfg &cfg, DrmContextImpl *ctx,
+                   std::vector<uint8_t> &pending, bool &has_pending) {
+  if (has_pending) return true;
+  if (handle == nullptr) {
+    drm_attached *h = nullptr;
+    if (open_attached(cfg, ctx->lock_dir, DRM_ATTACHED_CONSUMER, 1, &h)) handle = h;
+    else return false;
+  }
+  uint64_t missed = 0;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    drm_borrow_view view{};
+    const drm_status st = drm_attached_borrow_next(handle, &view, &missed);
+    if (st == DRM_OK) {
+      if (view.data != nullptr && view.len > 0) {
+        const auto *p = static_cast<const uint8_t *>(view.data);
+        pending.assign(p, p + view.len);
+      } else {
+        pending.clear();
+      }
+      (void)drm_attached_borrow_release(handle, view.token);
+      has_pending = true;
+      return true;
+    }
+    if (st != DRM_ERR_GAP) return false;
+  }
+  return false;
+}
+
 void ensure_subscription_open(DrmSubscription *s) {
   if (s->attached != nullptr) return;
   drm_attached *h = nullptr;
@@ -695,9 +769,12 @@ rmw_ret_t rmw_return_loaned_message_from_subscription(const rmw_subscription_t *
 
 rmw_ret_t rmw_publisher_count_matched_subscriptions(const rmw_publisher_t *publisher,
                                                      size_t *subscription_count) {
-  (void)publisher;
   if (subscription_count == nullptr) return RMW_RET_INVALID_ARGUMENT;
   *subscription_count = 0;
+  if (publisher != nullptr && publisher->data != nullptr) {
+    auto *p = static_cast<DrmPublisher *>(publisher->data);
+    if (!p->sink && p->cfg.sample_max > 0) *subscription_count = 1;
+  }
   return RMW_RET_OK;
 }
 
@@ -806,9 +883,12 @@ rmw_ret_t rmw_destroy_subscription(rmw_node_t *node, rmw_subscription_t *subscri
 
 rmw_ret_t rmw_subscription_count_matched_publishers(const rmw_subscription_t *subscription,
                                                     size_t *publisher_count) {
-  (void)subscription;
   if (publisher_count == nullptr) return RMW_RET_INVALID_ARGUMENT;
   *publisher_count = 0;
+  if (subscription != nullptr && subscription->data != nullptr) {
+    auto *s = static_cast<DrmSubscription *>(subscription->data);
+    if (!s->sink && s->cfg.sample_max > 0) *publisher_count = 1;
+  }
   return RMW_RET_OK;
 }
 
@@ -994,21 +1074,22 @@ rmw_ret_t rmw_wait(rmw_subscriptions_t *subscriptions, rmw_guard_conditions_t *g
   auto *ws = static_cast<DrmWaitSet *>(wait_set->data);
   std::vector<void *> sub_ptrs;
   std::vector<void *> gc_ptrs;
-  if (subscriptions != nullptr) {
+  std::vector<void *> svc_ptrs;
+  std::vector<void *> cli_ptrs;
+  if (subscriptions != nullptr)
     sub_ptrs.assign(subscriptions->subscribers,
                     subscriptions->subscribers + subscriptions->subscriber_count);
-  }
-  if (guard_conditions != nullptr) {
+  if (guard_conditions != nullptr)
     gc_ptrs.assign(guard_conditions->guard_conditions,
                    guard_conditions->guard_conditions + guard_conditions->guard_condition_count);
-  }
+  if (services != nullptr)
+    svc_ptrs.assign(services->services, services->services + services->service_count);
+  if (clients != nullptr)
+    cli_ptrs.assign(clients->clients, clients->clients + clients->client_count);
   const uint64_t start = now_ns();
   uint64_t deadline = 0;
   const bool infinite = wait_timeout == nullptr;
-  if (!infinite) {
-    const uint64_t dur = wait_timeout->sec * 1000000000ULL + wait_timeout->nsec;
-    deadline = start + dur;
-  }
+  if (!infinite) deadline = start + wait_timeout->sec * 1000000000ULL + wait_timeout->nsec;
   for (;;) {
     bool ready = false;
     for (size_t i = 0; i < sub_ptrs.size(); ++i) {
@@ -1021,11 +1102,29 @@ rmw_ret_t rmw_wait(rmw_subscriptions_t *subscriptions, rmw_guard_conditions_t *g
       }
       if (r) ready = true;
     }
+    for (size_t i = 0; i < svc_ptrs.size(); ++i) {
+      auto *s = static_cast<DrmService *>(svc_ptrs[i]);
+      bool r = false;
+      if (s != nullptr && !s->shell) {
+        std::lock_guard<std::mutex> lk(s->mu);
+        r = poll_consumer(s->req_consumer, s->req_cfg, s->ctx, s->pending, s->has_pending);
+      }
+      if (r) ready = true;
+    }
+    for (size_t i = 0; i < cli_ptrs.size(); ++i) {
+      auto *c = static_cast<DrmClient *>(cli_ptrs[i]);
+      bool r = false;
+      if (c != nullptr && !c->shell) {
+        std::lock_guard<std::mutex> lk(c->mu);
+        r = poll_consumer(c->resp_consumer, c->resp_cfg, c->ctx, c->pending, c->has_pending);
+      }
+      if (r) ready = true;
+    }
     for (size_t i = 0; i < gc_ptrs.size(); ++i) {
       auto *g = static_cast<GuardData *>(gc_ptrs[i]);
       if (g != nullptr && g->triggered.exchange(false)) ready = true;
     }
-    if (ready || (infinite ? false : now_ns() >= deadline) || ws->ctx->shutdown.load()) {
+    if (ready || (!infinite && now_ns() >= deadline) || ws->ctx->shutdown.load()) {
       if (subscriptions != nullptr) {
         for (size_t i = 0; i < sub_ptrs.size(); ++i) {
           auto *s = static_cast<DrmSubscription *>(sub_ptrs[i]);
@@ -1037,15 +1136,31 @@ rmw_ret_t rmw_wait(rmw_subscriptions_t *subscriptions, rmw_guard_conditions_t *g
           subscriptions->subscribers[i] = r ? sub_ptrs[i] : nullptr;
         }
       }
-      if (guard_conditions != nullptr) {
-        // Triggered guards were consumed locally; non-triggered entries are null.
+      if (services != nullptr) {
+        for (size_t i = 0; i < svc_ptrs.size(); ++i) {
+          auto *s = static_cast<DrmService *>(svc_ptrs[i]);
+          bool r = false;
+          if (s != nullptr) {
+            std::lock_guard<std::mutex> lk(s->mu);
+            r = s->has_pending;
+          }
+          services->services[i] = r ? svc_ptrs[i] : nullptr;
+        }
+      }
+      if (clients != nullptr) {
+        for (size_t i = 0; i < cli_ptrs.size(); ++i) {
+          auto *c = static_cast<DrmClient *>(cli_ptrs[i]);
+          bool r = false;
+          if (c != nullptr) {
+            std::lock_guard<std::mutex> lk(c->mu);
+            r = c->has_pending;
+          }
+          clients->clients[i] = r ? cli_ptrs[i] : nullptr;
+        }
+      }
+      if (guard_conditions != nullptr)
         for (size_t i = 0; i < gc_ptrs.size(); ++i)
           guard_conditions->guard_conditions[i] = nullptr;
-      }
-      if (services != nullptr)
-        for (size_t i = 0; i < services->service_count; ++i) services->services[i] = nullptr;
-      if (clients != nullptr)
-        for (size_t i = 0; i < clients->client_count; ++i) clients->clients[i] = nullptr;
       if (events != nullptr)
         for (size_t i = 0; i < events->event_count; ++i) events->events[i] = nullptr;
       if (!ready) return RMW_RET_TIMEOUT;
@@ -1054,57 +1169,108 @@ rmw_ret_t rmw_wait(rmw_subscriptions_t *subscriptions, rmw_guard_conditions_t *g
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
 }
+
 rmw_service_t *rmw_create_service(const rmw_node_t *node,
                                   const rosidl_service_type_support_t *type_support,
                                   const char *service_name,
                                   const rmw_qos_profile_t *qos_policies) {
-  (void)type_support;
   (void)qos_policies;
-  if (node == nullptr || node->data == nullptr || service_name == nullptr) return nullptr;
+  if (node == nullptr || node->data == nullptr || type_support == nullptr ||
+      service_name == nullptr)
+    return nullptr;
   auto *nd = static_cast<DrmNodeData *>(node->data);
+  DrmContextImpl *ctx = nd->ctx;
   auto *s = new DrmService();
-  s->ctx = nd->ctx;
+  s->ctx = ctx;
   s->name = service_name;
   s->node_name = nd->name;
   s->node_ns = nd->ns;
+  s->ts = type_support;
+  const TopicCfg *rq = find_service_topic(ctx, service_name, "request");
+  const TopicCfg *rs = find_service_topic(ctx, service_name, "response");
+  if (rq == nullptr || rs == nullptr) {
+    if (!is_parameter_service(service_name)) {
+      fprintf(stderr, "[rmw_drm_cpp] undeclared service: %s\n", service_name);
+      delete s;
+      return nullptr;
+    }
+    s->shell = true;
+  } else {
+    s->req_cfg = *rq;
+    s->resp_cfg = *rs;
+    if (!open_attached(s->resp_cfg, ctx->lock_dir, DRM_ATTACHED_PUBLISHER, 5000, &s->resp_pub)) {
+      fprintf(stderr, "[rmw_drm_cpp] service response attach failed for %s\n", service_name);
+      delete s;
+      return nullptr;
+    }
+    drm_attached *h = nullptr;
+    if (open_attached(s->req_cfg, ctx->lock_dir, DRM_ATTACHED_CONSUMER, 1, &h))
+      s->req_consumer = h;
+  }
   auto *svc = static_cast<rmw_service_t *>(calloc(1, sizeof(rmw_service_t)));
   svc->implementation_identifier = kImpl;
   svc->data = s;
   svc->service_name = strdup(service_name);
-  register_entity(nd->ctx, Entity{service_name, "ros2/srv", nd->name, nd->ns, 2});
+  if (!s->shell) register_entity(ctx, Entity{service_name, "ros2/srv", nd->name, nd->ns, 2});
   return svc;
 }
-
 rmw_ret_t rmw_destroy_service(rmw_node_t *node, rmw_service_t *service) {
   if (node == nullptr || service == nullptr) return RMW_RET_INVALID_ARGUMENT;
   auto *s = static_cast<DrmService *>(service->data);
   if (s != nullptr) {
-    unregister_entity(s->ctx, s->name, 2);
+    if (!s->shell) unregister_entity(s->ctx, s->name, 2);
+    if (s->resp_pub != nullptr) drm_attached_close(s->resp_pub);
+    if (s->req_consumer != nullptr) drm_attached_close(s->req_consumer);
     delete s;
   }
   free(const_cast<char *>(service->service_name));
   free(service);
   return RMW_RET_OK;
 }
-
 rmw_ret_t rmw_take_request(const rmw_service_t *service, rmw_service_info_t *request_header,
                            void *ros_request, bool *taken) {
-  (void)service;
-  (void)request_header;
-  (void)ros_request;
-  if (taken == nullptr) return RMW_RET_INVALID_ARGUMENT;
-  *taken = false;
+  if (service == nullptr || service->data == nullptr || request_header == nullptr ||
+      ros_request == nullptr || taken == nullptr)
+    return RMW_RET_INVALID_ARGUMENT;
+  auto *s = static_cast<DrmService *>(service->data);
+  if (s->shell) {
+    *taken = false;
+    return RMW_RET_OK;
+  }
+  std::lock_guard<std::mutex> lk(s->mu);
+  if (!poll_consumer(s->req_consumer, s->req_cfg, s->ctx, s->pending, s->has_pending)) {
+    *taken = false;
+    return RMW_RET_OK;
+  }
+  if (!deserialize_message(s->ts->request_typesupport, s->pending.data(), s->pending.size(),
+                           ros_request)) {
+    s->has_pending = false;
+    return RMW_RET_ERROR;
+  }
+  s->has_pending = false;
+  *taken = true;
+  memset(request_header, 0, sizeof(*request_header));
+  request_header->request_id.sequence_number = static_cast<int64_t>(++s->seq);
+  request_header->source_timestamp = static_cast<int64_t>(now_ns());
+  request_header->received_timestamp = static_cast<int64_t>(now_ns());
   return RMW_RET_OK;
 }
-
 rmw_ret_t rmw_send_response(const rmw_service_t *service, rmw_request_id_t *response_header,
                             void *ros_response) {
-  (void)service;
   (void)response_header;
-  (void)ros_response;
-  return RMW_RET_UNSUPPORTED;
+  if (service == nullptr || service->data == nullptr || ros_response == nullptr)
+    return RMW_RET_INVALID_ARGUMENT;
+  auto *s = static_cast<DrmService *>(service->data);
+  if (s->shell) return RMW_RET_OK;
+  std::vector<uint8_t> bytes;
+  if (!serialize_message(s->ts->response_typesupport, ros_response, bytes,
+                         s->resp_cfg.sample_max))
+    return RMW_RET_INVALID_ARGUMENT;
+  std::lock_guard<std::mutex> lk(s->mu);
+  if (s->resp_pub == nullptr) return RMW_RET_ERROR;
+  const drm_status st = drm_attached_publish(s->resp_pub, bytes.data(), bytes.size(), nullptr);
+  return st == DRM_OK ? RMW_RET_OK : RMW_RET_ERROR;
 }
-
 rmw_ret_t rmw_service_set_on_new_request_callback(rmw_service_t *service,
                                                   rmw_event_callback_t callback,
                                                   const void *user_data) {
@@ -1118,52 +1284,106 @@ rmw_client_t *rmw_create_client(const rmw_node_t *node,
                                 const rosidl_service_type_support_t *type_support,
                                 const char *service_name,
                                 const rmw_qos_profile_t *qos_policies) {
-  (void)type_support;
   (void)qos_policies;
-  if (node == nullptr || node->data == nullptr || service_name == nullptr) return nullptr;
+  if (node == nullptr || node->data == nullptr || type_support == nullptr ||
+      service_name == nullptr)
+    return nullptr;
   auto *nd = static_cast<DrmNodeData *>(node->data);
+  DrmContextImpl *ctx = nd->ctx;
   auto *c = new DrmClient();
-  c->ctx = nd->ctx;
+  c->ctx = ctx;
   c->name = service_name;
+  c->node_name = nd->name;
+  c->node_ns = nd->ns;
+  c->ts = type_support;
+  const TopicCfg *rq = find_service_topic(ctx, service_name, "request");
+  const TopicCfg *rs = find_service_topic(ctx, service_name, "response");
+  if (rq == nullptr || rs == nullptr) {
+    if (!is_parameter_service(service_name)) {
+      fprintf(stderr, "[rmw_drm_cpp] undeclared service client: %s\n", service_name);
+      delete c;
+      return nullptr;
+    }
+    c->shell = true;
+  } else {
+    c->req_cfg = *rq;
+    c->resp_cfg = *rs;
+    if (!open_attached(c->req_cfg, ctx->lock_dir, DRM_ATTACHED_PUBLISHER, 5000, &c->req_pub)) {
+      fprintf(stderr, "[rmw_drm_cpp] service request attach failed for %s\n", service_name);
+      delete c;
+      return nullptr;
+    }
+    drm_attached *h = nullptr;
+    if (open_attached(c->resp_cfg, ctx->lock_dir, DRM_ATTACHED_CONSUMER, 1, &h))
+      c->resp_consumer = h;
+  }
   auto *cli = static_cast<rmw_client_t *>(calloc(1, sizeof(rmw_client_t)));
   cli->implementation_identifier = kImpl;
   cli->data = c;
   cli->service_name = strdup(service_name);
-  register_entity(nd->ctx, Entity{service_name, "ros2/srv", nd->name, nd->ns, 3});
+  if (!c->shell) register_entity(ctx, Entity{service_name, "ros2/srv", nd->name, nd->ns, 3});
   return cli;
 }
-
 rmw_ret_t rmw_destroy_client(rmw_node_t *node, rmw_client_t *client) {
   if (node == nullptr || client == nullptr) return RMW_RET_INVALID_ARGUMENT;
   auto *c = static_cast<DrmClient *>(client->data);
   if (c != nullptr) {
-    unregister_entity(c->ctx, c->name, 3);
+    if (!c->shell) unregister_entity(c->ctx, c->name, 3);
+    if (c->req_pub != nullptr) drm_attached_close(c->req_pub);
+    if (c->resp_consumer != nullptr) drm_attached_close(c->resp_consumer);
     delete c;
   }
   free(const_cast<char *>(client->service_name));
   free(client);
   return RMW_RET_OK;
 }
-
 rmw_ret_t rmw_send_request(const rmw_client_t *client, const void *ros_request,
                            int64_t *sequence_id) {
-  (void)client;
-  (void)ros_request;
-  if (sequence_id == nullptr) return RMW_RET_INVALID_ARGUMENT;
+  if (client == nullptr || client->data == nullptr || ros_request == nullptr ||
+      sequence_id == nullptr)
+    return RMW_RET_INVALID_ARGUMENT;
+  auto *c = static_cast<DrmClient *>(client->data);
   *sequence_id = 0;
-  return RMW_RET_UNSUPPORTED;
-}
-
-rmw_ret_t rmw_take_response(const rmw_client_t *client, rmw_service_info_t *request_header,
-                            void *ros_response, bool *taken) {
-  (void)client;
-  (void)request_header;
-  (void)ros_response;
-  if (taken == nullptr) return RMW_RET_INVALID_ARGUMENT;
-  *taken = false;
+  if (c->shell) return RMW_RET_UNSUPPORTED;
+  std::vector<uint8_t> bytes;
+  if (!serialize_message(c->ts->request_typesupport, ros_request, bytes, c->req_cfg.sample_max))
+    return RMW_RET_INVALID_ARGUMENT;
+  std::lock_guard<std::mutex> lk(c->mu);
+  if (c->req_pub == nullptr) return RMW_RET_ERROR;
+  const drm_status st = drm_attached_publish(c->req_pub, bytes.data(), bytes.size(), nullptr);
+  if (st != DRM_OK) return RMW_RET_ERROR;
+  c->last_seq = c->next_seq++;
+  *sequence_id = c->last_seq;
   return RMW_RET_OK;
 }
-
+rmw_ret_t rmw_take_response(const rmw_client_t *client, rmw_service_info_t *request_header,
+                            void *ros_response, bool *taken) {
+  if (client == nullptr || client->data == nullptr || request_header == nullptr ||
+      ros_response == nullptr || taken == nullptr)
+    return RMW_RET_INVALID_ARGUMENT;
+  auto *c = static_cast<DrmClient *>(client->data);
+  if (c->shell) {
+    *taken = false;
+    return RMW_RET_OK;
+  }
+  std::lock_guard<std::mutex> lk(c->mu);
+  if (!poll_consumer(c->resp_consumer, c->resp_cfg, c->ctx, c->pending, c->has_pending)) {
+    *taken = false;
+    return RMW_RET_OK;
+  }
+  if (!deserialize_message(c->ts->response_typesupport, c->pending.data(), c->pending.size(),
+                           ros_response)) {
+    c->has_pending = false;
+    return RMW_RET_ERROR;
+  }
+  c->has_pending = false;
+  *taken = true;
+  memset(request_header, 0, sizeof(*request_header));
+  request_header->request_id.sequence_number = c->last_seq;
+  request_header->source_timestamp = static_cast<int64_t>(now_ns());
+  request_header->received_timestamp = static_cast<int64_t>(now_ns());
+  return RMW_RET_OK;
+}
 rmw_ret_t rmw_client_set_on_new_response_callback(rmw_client_t *client,
                                                   rmw_event_callback_t callback,
                                                   const void *user_data) {
@@ -1176,12 +1396,12 @@ rmw_ret_t rmw_client_set_on_new_response_callback(rmw_client_t *client,
 rmw_ret_t rmw_service_server_is_available(const rmw_node_t *node,
                                           const rmw_client_t *client, bool *is_available) {
   (void)node;
-  (void)client;
-  if (is_available == nullptr) return RMW_RET_INVALID_ARGUMENT;
-  *is_available = false;
+  if (client == nullptr || client->data == nullptr || is_available == nullptr)
+    return RMW_RET_INVALID_ARGUMENT;
+  auto *c = static_cast<DrmClient *>(client->data);
+  *is_available = !c->shell;
   return RMW_RET_OK;
 }
-
 rmw_ret_t rmw_get_gid_for_publisher(const rmw_publisher_t *publisher, rmw_gid_t *gid) {
   if (publisher == nullptr || gid == nullptr) return RMW_RET_INVALID_ARGUMENT;
   memset(gid, 0, sizeof(*gid));
