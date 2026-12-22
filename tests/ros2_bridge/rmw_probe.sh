@@ -37,6 +37,7 @@ sleep 5.5
 OK=1
 grep -q "I heard: \[Hello World: 1\]" /tmp/rmw_listener.log || OK=0
 grep -q "I heard: \[Hello World: 2\]" /tmp/rmw_listener.log || OK=0
+timeout 3 ros2 topic list --no-daemon 2>/dev/null | grep -q '^/chatter' || OK=0
 echo "talker: $(tail -1 /tmp/rmw_talker.log)"
 echo "listener: $(grep -c 'I heard' /tmp/rmw_listener.log) message(s)"
 grep -q "undeclared publisher topic: /undeclared" <(timeout 3 ros2 run demo_nodes_cpp talker --ros-args -r chatter:=/undeclared 2>&1) || OK=0

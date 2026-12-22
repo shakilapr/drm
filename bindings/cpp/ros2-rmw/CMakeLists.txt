@@ -39,3 +39,5 @@ target_link_libraries(rmw_drm_cpp PRIVATE
   fastcdr
   ${rcutils_LIBRARIES}
   ${DRM_FFI})
+
+install(TARGETS rmw_drm_cpp LIBRARY DESTINATION lib)

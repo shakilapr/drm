@@ -71,6 +71,8 @@ struct DrmContextImpl {
   std::string deployment_id;
   std::string lock_dir;
   std::map<std::string, TopicCfg> topics;
+  std::vector<std::pair<std::string, std::string>> declared_topics;
+  std::vector<std::pair<std::string, std::string>> declared_services;
   std::mutex mu;
   std::vector<Entity> entities;
   std::vector<DrmNodeData *> nodes;
@@ -198,6 +200,11 @@ std::string lock_dir_from_env() {
   return p ? p : "/tmp/drm-rmw-locks";
 }
 
+bool ends_with_local(const std::string &s, const std::string &suffix) {
+  return s.size() >= suffix.size() &&
+         s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
 DrmContextImpl *load_context() {
   const std::string path = deployment_path();
   if (path.empty()) {
@@ -237,6 +244,32 @@ DrmContextImpl *load_context() {
       c.overflow = v.value("overflow", std::string("overwrite")) == "reject" ? 1 : 0;
       c.segment = segment_name(ctx->deployment_id, c.slot);
       ctx->topics.emplace(c.drm_name, std::move(c));
+    }
+    for (const auto &it : j.at("topics").items()) {
+      const std::string &key = it.key();
+      const std::string type = it.value().value("ros_type", "");
+      if (key.rfind("ros/", 0) != 0) continue;
+      const std::string rest = key.substr(4);
+      const std::string svc_prefix = "svc/";
+      if (rest.rfind(svc_prefix, 0) == 0) {
+        const std::string body = rest.substr(svc_prefix.size());
+        const std::string req_suffix = "/request";
+        const std::string resp_suffix = "/response";
+        std::string svc;
+        if (ends_with_local(body, req_suffix))
+          svc = body.substr(0, body.size() - req_suffix.size());
+        else if (ends_with_local(body, resp_suffix))
+          svc = body.substr(0, body.size() - resp_suffix.size());
+        if (!svc.empty()) {
+          const std::string name = "/" + svc;
+          bool seen = false;
+          for (const auto &e : ctx->declared_services)
+            if (e.first == name) seen = true;
+          if (!seen) ctx->declared_services.emplace_back(name, type.empty() ? "ros2/srv" : type);
+        }
+      } else {
+        ctx->declared_topics.emplace_back("/" + rest, type.empty() ? "ros2/msg" : type);
+      }
     }
   } catch (const std::exception &e) {
     fprintf(stderr, "[rmw_drm_cpp] deployment shape: %s\n", e.what());
@@ -1509,42 +1542,54 @@ rmw_ret_t rmw_get_topic_names_and_types(const rmw_node_t *node, rcutils_allocato
   if (node == nullptr || allocator == nullptr || topic_names_and_types == nullptr)
     return RMW_RET_INVALID_ARGUMENT;
   auto *nd = static_cast<DrmNodeData *>(node->data);
-  std::vector<std::pair<std::string, std::string>> items;
+  std::vector<std::pair<std::string, std::string>> items = nd->ctx->declared_topics;
   {
     std::lock_guard<std::mutex> lk(nd->ctx->mu);
     for (const auto &e : nd->ctx->entities) {
-      if (e.kind == 0 || e.kind == 1) {
-        bool seen = false;
-        for (const auto &i : items)
-          if (i.first == e.name) seen = true;
-        if (!seen) items.emplace_back(e.name, e.type);
+      if (e.kind != 0 && e.kind != 1) continue;
+      bool found = false;
+      for (auto &i : items) {
+        if (i.first == e.name) {
+          if (e.type != "ros2/msg") i.second = e.type;
+          found = true;
+          break;
+        }
       }
+      if (!found) items.emplace_back(e.name, e.type);
     }
   }
   fill_names_and_types(topic_names_and_types, items, allocator);
   return RMW_RET_OK;
 }
-
 rmw_ret_t rmw_get_service_names_and_types(const rmw_node_t *node, rcutils_allocator_t *allocator,
                                           rmw_names_and_types_t *service_names_and_types) {
   if (node == nullptr || allocator == nullptr || service_names_and_types == nullptr)
     return RMW_RET_INVALID_ARGUMENT;
-  fill_names_and_types(service_names_and_types, {}, allocator);
+  auto *nd = static_cast<DrmNodeData *>(node->data);
+  std::vector<std::pair<std::string, std::string>> items = nd->ctx->declared_services;
+  fill_names_and_types(service_names_and_types, items, allocator);
   return RMW_RET_OK;
 }
-
 rmw_ret_t rmw_get_publisher_names_and_types_by_node(const rmw_node_t *node,
                                                     rcutils_allocator_t *allocator,
                                                     const char *node_name,
                                                     const char *node_namespace,
                                                     bool no_demangle,
                                                     rmw_names_and_types_t *out) {
-  (void)node;
-  (void)node_name;
-  (void)node_namespace;
   (void)no_demangle;
-  if (allocator == nullptr || out == nullptr) return RMW_RET_INVALID_ARGUMENT;
-  fill_names_and_types(out, {}, allocator);
+  if (node == nullptr || allocator == nullptr || out == nullptr) return RMW_RET_INVALID_ARGUMENT;
+  auto *nd = static_cast<DrmNodeData *>(node->data);
+  std::vector<std::pair<std::string, std::string>> items;
+  {
+    std::lock_guard<std::mutex> lk(nd->ctx->mu);
+    for (const auto &e : nd->ctx->entities) {
+      if (e.kind != 0) continue;
+      if (node_name != nullptr && e.node_name != node_name) continue;
+      if (node_namespace != nullptr && e.ns != node_namespace) continue;
+      items.emplace_back(e.name, e.type);
+    }
+  }
+  fill_names_and_types(out, items, allocator);
   return RMW_RET_OK;
 }
 
@@ -1554,10 +1599,22 @@ rmw_ret_t rmw_get_subscriber_names_and_types_by_node(const rmw_node_t *node,
                                                      const char *node_namespace,
                                                      bool no_demangle,
                                                      rmw_names_and_types_t *out) {
-  return rmw_get_publisher_names_and_types_by_node(node, allocator, node_name, node_namespace,
-                                                   no_demangle, out);
+  (void)no_demangle;
+  if (node == nullptr || allocator == nullptr || out == nullptr) return RMW_RET_INVALID_ARGUMENT;
+  auto *nd = static_cast<DrmNodeData *>(node->data);
+  std::vector<std::pair<std::string, std::string>> items;
+  {
+    std::lock_guard<std::mutex> lk(nd->ctx->mu);
+    for (const auto &e : nd->ctx->entities) {
+      if (e.kind != 1) continue;
+      if (node_name != nullptr && e.node_name != node_name) continue;
+      if (node_namespace != nullptr && e.ns != node_namespace) continue;
+      items.emplace_back(e.name, e.type);
+    }
+  }
+  fill_names_and_types(out, items, allocator);
+  return RMW_RET_OK;
 }
-
 rmw_ret_t rmw_get_service_names_and_types_by_node(const rmw_node_t *node,
                                                   rcutils_allocator_t *allocator,
                                                   const char *node_name,
@@ -1588,6 +1645,9 @@ rmw_ret_t rmw_count_publishers(const rmw_node_t *node, const char *topic_name, s
   *count = 0;
   for (const auto &e : nd->ctx->entities)
     if (e.kind == 0 && e.name == topic_name) ++*count;
+  if (*count == 0)
+    for (const auto &e : nd->ctx->declared_topics)
+      if (e.first == topic_name) { *count = 1; break; }
   return RMW_RET_OK;
 }
 
@@ -1599,6 +1659,9 @@ rmw_ret_t rmw_count_subscribers(const rmw_node_t *node, const char *topic_name, 
   *count = 0;
   for (const auto &e : nd->ctx->entities)
     if (e.kind == 1 && e.name == topic_name) ++*count;
+  if (*count == 0)
+    for (const auto &e : nd->ctx->declared_topics)
+      if (e.first == topic_name) { *count = 1; break; }
   return RMW_RET_OK;
 }
 
@@ -1610,6 +1673,9 @@ rmw_ret_t rmw_count_clients(const rmw_node_t *node, const char *service_name, si
   *count = 0;
   for (const auto &e : nd->ctx->entities)
     if (e.kind == 3 && e.name == service_name) ++*count;
+  if (*count == 0)
+    for (const auto &e : nd->ctx->declared_services)
+      if (e.first == service_name) { *count = 1; break; }
   return RMW_RET_OK;
 }
 
@@ -1621,6 +1687,9 @@ rmw_ret_t rmw_count_services(const rmw_node_t *node, const char *service_name, s
   *count = 0;
   for (const auto &e : nd->ctx->entities)
     if (e.kind == 2 && e.name == service_name) ++*count;
+  if (*count == 0)
+    for (const auto &e : nd->ctx->declared_services)
+      if (e.first == service_name) { *count = 1; break; }
   return RMW_RET_OK;
 }
 

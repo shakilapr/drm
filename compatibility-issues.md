@@ -551,3 +551,8 @@ round-trip harness "currently fails to compile" because generated code derives
 RMW path update: `rmw_drm_cpp` runs unmodified ROS 2 nodes directly over declared DRM topics
 (`rmw_probe.sh`), services (`rmw_service_probe.sh`), and actions including feedback and
 cancellation (`rmw_action_probe.sh`), so package source edits are unnecessary.
+
+
+RMW real-package evidence: `rmw_tf_probe.sh` runs real `tf2_ros static_transform_publisher`
+and `tf2_echo` over `/tf_static`; `rmw_probe.sh`/`rmw_service_probe.sh` also verify
+`ros2 topic list --no-daemon` and `ros2 service list --no-daemon` see manifest entries.

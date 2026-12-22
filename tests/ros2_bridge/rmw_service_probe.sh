@@ -29,7 +29,11 @@ sleep 1
 timeout 4 ros2 run demo_nodes_cpp add_two_ints_client > /tmp/rmw_svc_client.log 2>&1
 RC=$?
 sleep 0.5
-if [ "$RC" -eq 0 ] && grep -q "Result of add_two_ints: 5" /tmp/rmw_svc_client.log; then
+OK=1
+[ "$RC" -eq 0 ] || OK=0
+grep -q "Result of add_two_ints: 5" /tmp/rmw_svc_client.log || OK=0
+timeout 3 ros2 service list --no-daemon -t 2>/dev/null | grep -q '^/add_two_ints' || OK=0
+if [ "$OK" -eq 1 ]; then
   echo "RMW_SERVICE_PASS"
   exit 0
 else

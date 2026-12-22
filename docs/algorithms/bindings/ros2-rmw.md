@@ -11,6 +11,10 @@ REQ: REQ-BIND-029, REQ-BIND-030, REQ-BIND-031.
 - ROS topic `/name` maps to deployment topic `ros/name` (leading slash
   stripped). Undeclared topics are refused at create time; a publisher whose
   declared topic already has a live publisher in this context is refused.
+- Deployment entries may carry an optional `ros_type` string; graph queries use
+  it for the ROS type name, otherwise `ros2/msg` or `ros2/srv`. Graph queries
+  list declared topics/services as well as local entities, so `ros2 topic list`
+  and `ros2 service list` work with `--no-daemon`.
 - Each endpoint opens the attached segment derived from the deployment slot:
   `/drm.<deployment_id>.<slot16>`, using `drm_attached_open_aligned` with the
   deployment's hashes, capacity, depth, pool, overflow, and `slot_align`.
@@ -69,3 +73,4 @@ and CDR dependencies.
 | `tests/ros2_bridge/rmw_probe.sh` | talker/listener exchange + undeclared topic / duplicate publisher refusal |
 | `tests/ros2_bridge/rmw_service_probe.sh` | `demo_nodes_cpp` `add_two_ints` service over declared request/response topics |
 | `tests/ros2_bridge/rmw_action_probe.sh` | ROS `Fibonacci` action goal/result/feedback and cancel (`STATUS 5`) over RMW services/topics |
+| `tests/ros2_bridge/rmw_tf_probe.sh` | real `tf2_ros static_transform_publisher` → `/tf_static` → `tf2_echo` lookup |
